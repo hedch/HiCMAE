@@ -208,6 +208,48 @@ def train_fold(splits, args, folder):
     torch.save(raw.state_dict(), folder/'final.pth')
 
 
+def train_units(units, device=None):
+    import csv
+
+    if device is not None:
+        import torch
+        torch.cuda.set_device(device)
+
+    for _, _, folder in units:
+        config = argparse.Namespace(**json.loads((folder/'config.json').read_text()))
+        if device is not None:
+            config.device = device
+            config.gpu_ids = None
+        splits = {}
+        for split in ('train', 'test'):
+            with (folder/(split+'.csv')).open(newline='') as stream:
+                records = list(csv.DictReader(stream))
+            for row in records:
+                for key in ('actor', 'label', 'noise_seed'):
+                    row[key] = int(row[key])
+            splits[split] = records
+        train_fold(splits, config, folder)
+
+
+def train_on_fold_gpus(root, args):
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+
+    units = list(experiment_units(root, vars(args)))
+    folds = args.holdout_groups
+    gpu_ids = args.fold_gpus
+    # One spawned process per GPU. All blocks of a fold stay together.
+    with ProcessPoolExecutor(max_workers=len(gpu_ids), mp_context=get_context('spawn')) as pool:
+        jobs = []
+        for index, gpu in enumerate(gpu_ids):
+            assigned = folds[index * len(folds) // len(gpu_ids):(index + 1) * len(folds) // len(gpu_ids)]
+            device = f'cuda:{gpu}'
+            print(f'{device}: folds {assigned}', flush=True)
+            jobs.append(pool.submit(train_units, [unit for unit in units if unit[0] in assigned], device))
+        for job in jobs:
+            job.result()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('video-root','audio-root','output-dir'):
@@ -229,7 +271,10 @@ def main():
     p.add_argument('--mlp-dropout', type=float, default=.1)
     p.add_argument('--noise-rms', type=float, default=.05)
     p.add_argument('--device', default='cuda')
-    p.add_argument('--gpu-ids', type=int, nargs='+')
+    gpu_options = p.add_mutually_exclusive_group()
+    gpu_options.add_argument('--gpu-ids', type=int, nargs='+')
+    gpu_options.add_argument('--fold-gpus', type=int, nargs='+',
+                             help='Train disjoint groups of folds concurrently, one worker per listed GPU.')
     p.add_argument('--skip-explanations', action='store_true', help=argparse.SUPPRESS)  # Legacy no-op.
     p.add_argument('--prepare-only', action='store_true')
     args = p.parse_args()
@@ -240,6 +285,17 @@ def main():
         p.error('The three positive training actor counts must sum to 20.')
     if min(args.batch_size,args.epochs,args.depth,args.blocks_per_fold,*args.mlp_hidden_dims)<1 or args.seed<0:
         p.error('Positive dimensions, epochs, batch size and a nonnegative seed are required.')
+    if args.fold_gpus:
+        if len(set(args.fold_gpus)) != len(args.fold_gpus) or min(args.fold_gpus) < 0:
+            p.error('--fold-gpus requires distinct nonnegative CUDA device IDs.')
+        if len(args.fold_gpus) > len(args.holdout_groups):
+            p.error('--fold-gpus requires at least one selected fold per GPU.')
+        if args.device != 'cuda':
+            p.error('--fold-gpus selects the devices directly. Omit --device.')
+        if not args.prepare_only:
+            import torch
+            if max(args.fold_gpus) >= torch.cuda.device_count():
+                p.error('A --fold-gpus ID is outside the range of visible CUDA devices.')
     args.neutral_frame_policy = 'first'
     args.training_audio_only_visual = 'gaussian_noise'
     root = Path(args.output_dir)
@@ -265,19 +321,10 @@ def main():
             for split, records in splits.items():
                 data.write_csv(folder/(split+'.csv'), records)
     if not args.prepare_only:
-        import csv
-        for fold, block, folder in experiment_units(root, vars(args)):
-            config = argparse.Namespace(**json.loads((folder/'config.json').read_text()))
-            splits = {}
-            for split in ('train', 'test'):
-                with (folder/(split+'.csv')).open(newline='') as stream:
-                    records = list(csv.DictReader(stream))
-                for row in records:
-                    for key in ('actor', 'label', 'noise_seed'):
-                        row[key] = int(row[key])
-                splits[split] = records
-            train_fold(splits, config, folder)
-    if not args.prepare_only:
+        if args.fold_gpus:
+            train_on_fold_gpus(root, args)
+        else:
+            train_units(experiment_units(root, vars(args)))
         from analyze_ravdess_actor_mlp import analyze
         analyze(root)
 
