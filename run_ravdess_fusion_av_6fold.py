@@ -1,0 +1,151 @@
+"""Six actor holdouts with audiovisual training and fusion-only emotion logits."""
+import argparse
+import random
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+import run_ravdess_actor_mlp as actor
+import run_ravdess_fusion as fusion
+from video_loss_explanations import VideoAttentionCapture, query_relevance
+
+
+def explain(model, loaders, rows, folder, device):
+    model.eval()
+    attention = model.encoder.blocks[-1].attn
+    heads, scale = attention.num_heads, attention.scale
+    for condition in actor.TEST:
+        dataset = loaders['test_' + condition].dataset
+        dest = folder / 'explanations' / condition
+        dest.mkdir(parents=True, exist_ok=True)
+        records = []
+        for i, row in enumerate(rows):
+            video, audio, label, _ = dataset[i]
+            video, audio = video[None].to(device), audio[None].to(device)
+            with torch.no_grad(), VideoAttentionCapture(model.encoder, last_layer_only=True) as capture:
+                original = model(video, audio)
+                rec = capture.records[len(model.encoder.blocks) - 1]
+                q, k, v = rec['q'], rec['k'], rec['v']
+
+            outputs = []
+            def before_projection(module, inputs):
+                outputs.append(inputs[0])
+
+            hook = attention.proj.register_forward_pre_hook(before_projection)
+            try:
+                attention.num_heads = 1
+                attention.scale = attention.proj.in_features ** -0.5
+                with torch.enable_grad():
+                    logits = model(video, audio)
+                    loss = F.cross_entropy(logits, torch.tensor([label], device=device))
+                    gradient, = torch.autograd.grad(loss, outputs[0])
+            finally:
+                hook.remove()
+                attention.num_heads, attention.scale = heads, scale
+
+            # Contiguous slices correspond to the original V projection channels.
+            b, h, n, d = v.shape
+            gradient = gradient.reshape(b, n, h, d).transpose(1, 2)
+            embed = model.encoder.patch_embed
+            grid = (video.shape[2] // embed.tubelet_size,
+                    video.shape[3] // embed.patch_size[0], video.shape[4] // embed.patch_size[1])
+            signed = query_relevance(q, k, v, gradient).reshape(grid).cpu().numpy()
+            if not np.isfinite(signed).all():
+                raise ValueError(f'Nonfinite relevance for {row["video"]}')
+            name = f'{i:04d}_{Path(row["video"]).stem}.npz'
+            np.savez_compressed(dest / name, signed=signed, positive=np.maximum(signed, 0))
+            pred = int(logits.argmax(1).item())
+            records.append(dict(row, condition=condition, original_prediction=original.argmax(1).item(),
+                                prediction=pred, correct=int(pred == label), loss=loss.item(), heatmap=name))
+        actor.data.write_csv(dest / 'single_head_retest.csv', records)
+
+
+def train_fold(args, groups, fold, rows, folder):
+    seed = args.seed + fold
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    test_actors = set(groups[fold - 1])
+    splits = {'train': [], 'test': []}
+    for row in rows:
+        if row['label'] not in range(len(actor.EMOTIONS)):
+            continue
+        if row['actor'] in test_actors:
+            splits['test'].append(dict(row))
+        else:
+            splits['train'].append(dict(row, condition='both', noise_seed=seed))
+    actor.data.attach_test_controls({'test': splits['test']}, rows, seed)
+    folder.mkdir()
+    for name, records in splits.items():
+        actor.data.write_csv(folder / (name + '.csv'), records)
+    loaders = actor.data.make_loaders(splits, args, assigned_conditions=True)
+    model = fusion.make_model(args)
+    if args.checkpoint:
+        fusion.load_pretrained(model, args.checkpoint)
+    model.to(args.device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs)
+    history = []
+    for epoch in range(1, args.epochs + 1):
+        loaders['train'].dataset.epoch = epoch - 1
+        records = actor.run_pass(model, loaders['train'], args, optimizer)
+        metrics = actor.data.classification_metrics(records)
+        history.append(dict(epoch=epoch, accuracy=metrics['accuracy'], loss=metrics['loss']))
+        actor.data.write_csv(folder / 'training.csv', history)
+        schedule.step()
+        print(f'Fold {fold}, epoch {epoch}: training accuracy {metrics["accuracy"]:.3f}', flush=True)
+    torch.save(model.state_dict(), folder / 'final.pth')
+    scores = {}
+    for cond in actor.TEST:
+        records = actor.run_pass(model, loaders['test_' + cond], args)
+        actor.data.write_csv(folder / f'test_{cond}.csv', records)
+        scores[cond] = actor.data.classification_metrics(records)
+    actor.save_json(folder / 'test_metrics.json', scores)
+    explain(model, loaders, splits['test'], folder, args.device)
+    return scores
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('video-root', 'audio-root', 'output-dir'):
+        parser.add_argument('--' + name, required=True)
+    parser.add_argument('--checkpoint')
+    parser.add_argument('--device', default='cuda:0')
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--epochs', type=int, default=30)
+    parser.add_argument('--batch-size', type=int, default=4)
+    parser.add_argument('--lr', type=float, default=1e-4)
+    parser.add_argument('--weight-decay', type=float, default=.05)
+    parser.add_argument('--embed-dim', type=int, choices=(384, 512), default=512)
+    parser.add_argument('--depth', type=int, default=10)
+    parser.add_argument('--fusion-depth', type=int, default=2)
+    parser.add_argument('--drop-path', type=float, default=.1)
+    parser.add_argument('--noise-rms', type=float, default=.05)
+    args = parser.parse_args()
+    args.classification = 'six-way'
+    args.heads = ['fusion_video', 'fusion_audio']
+    args.neutral_frame_policy = 'first'
+    root = Path(args.output_dir)
+    if root.exists() and any(root.iterdir()):
+        parser.error('Choose an empty output directory.')
+    if min(args.epochs, args.batch_size, args.depth, args.fusion_depth) < 1:
+        parser.error('Epochs, batch size and depths must be positive.')
+    rows = actor.data.discover(args.video_root, args.audio_root)
+    eligible = [r for r in rows if r['label'] in range(len(actor.EMOTIONS))]
+    if {r['actor'] for r in eligible} != set(range(1, 25)):
+        parser.error('Expected eligible speech trials for all 24 actors.')
+    groups = actor.actor_groups(args.seed)
+    root.mkdir(parents=True, exist_ok=True)
+    actor.save_json(root / 'experiment.json', dict(vars(args), groups=groups, emotions=actor.EMOTIONS))
+    totals = []
+    for fold in range(1, 7):
+        scores = train_fold(args, groups, fold, rows, root / f'fold_{fold:02d}')
+        totals.extend(dict(fold=fold, condition=c, accuracy=m['accuracy'],
+                           correct=m['correct'], total=m['total']) for c, m in scores.items())
+        actor.data.write_csv(root / 'fold_test_accuracy.csv', totals)
+
+
+if __name__ == '__main__':
+    main()
