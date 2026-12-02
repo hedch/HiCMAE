@@ -1,6 +1,8 @@
 """Six actor holdouts with audiovisual training and fusion-only emotion logits."""
 import argparse
+import multiprocessing
 import random
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -113,12 +115,29 @@ def train_fold(args, groups, fold, rows, folder):
     return scores
 
 
+def run_folds(args, device, folds, groups, rows, root):
+    args = argparse.Namespace(**vars(args))
+    args.device = device
+    if torch.device(device).type == 'cuda' and torch.device(device).index is not None:
+        torch.cuda.set_device(device)
+    totals = []
+    for fold in folds:
+        print(f'Running fold {fold} on {device}', flush=True)
+        scores = train_fold(args, groups, fold, rows, root / f'fold_{fold:02d}')
+        totals.extend(dict(fold=fold, condition=c, accuracy=m['accuracy'],
+                           correct=m['correct'], total=m['total']) for c, m in scores.items())
+    return totals
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('video-root', 'audio-root', 'output-dir'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--checkpoint')
-    parser.add_argument('--device', default='cuda:0')
+    devices = parser.add_mutually_exclusive_group()
+    devices.add_argument('--device', default='cuda:0')
+    devices.add_argument('--fold-gpus', type=int, nargs=3, metavar=('GPU1', 'GPU2', 'GPU3'),
+                         help='Three CUDA indices, each running two consecutive folds.')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--epochs', type=int, default=30)
     parser.add_argument('--batch-size', type=int, default=4)
@@ -138,6 +157,10 @@ def main():
         parser.error('Choose an empty output directory.')
     if min(args.epochs, args.batch_size, args.depth, args.fusion_depth) < 1:
         parser.error('Epochs, batch size and depths must be positive.')
+    if args.fold_gpus is not None:
+        if len(set(args.fold_gpus)) != 3 or any(
+                gpu < 0 or gpu >= torch.cuda.device_count() for gpu in args.fold_gpus):
+            parser.error('--fold-gpus requires three distinct, visible CUDA indices.')
     rows = actor.data.discover(args.video_root, args.audio_root)
     eligible = [r for r in rows if r['label'] in range(len(actor.EMOTIONS))]
     if {r['actor'] for r in eligible} != set(range(1, 25)):
@@ -145,12 +168,17 @@ def main():
     groups = actor.actor_groups(args.seed)
     root.mkdir(parents=True, exist_ok=True)
     actor.save_json(root / 'experiment.json', dict(vars(args), groups=groups, emotions=actor.EMOTIONS))
-    totals = []
-    for fold in range(1, 7):
-        scores = train_fold(args, groups, fold, rows, root / f'fold_{fold:02d}')
-        totals.extend(dict(fold=fold, condition=c, accuracy=m['accuracy'],
-                           correct=m['correct'], total=m['total']) for c, m in scores.items())
-        actor.data.write_csv(root / 'fold_test_accuracy.csv', totals)
+    if args.fold_gpus is None:
+        totals = run_folds(args, args.device, range(1, 7), groups, rows, root)
+    else:
+        with ProcessPoolExecutor(max_workers=3, mp_context=multiprocessing.get_context('spawn')) as pool:
+            jobs = []
+            for index, gpu in enumerate(args.fold_gpus):
+                first = 2 * index + 1
+                jobs.append(pool.submit(run_folds, args, f'cuda:{gpu}', (first, first + 1),
+                                        groups, rows, root))
+            totals = [row for job in jobs for row in job.result()]
+    actor.data.write_csv(root / 'fold_test_accuracy.csv', totals)
 
 
 if __name__ == '__main__':
