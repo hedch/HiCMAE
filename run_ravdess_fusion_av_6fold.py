@@ -87,6 +87,8 @@ def train_fold(args, groups, fold, rows, folder):
     model.to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs)
+    test_history = []
+    scores = {}
     history = []
     for epoch in range(1, args.epochs + 1):
         loaders['train'].dataset.epoch = epoch - 1
@@ -94,14 +96,18 @@ def train_fold(args, groups, fold, rows, folder):
         metrics = actor.data.classification_metrics(records)
         history.append(dict(epoch=epoch, accuracy=metrics['accuracy'], loss=metrics['loss']))
         actor.data.write_csv(folder / 'training.csv', history)
+        for cond in actor.TEST:
+            records = actor.run_pass(model, loaders['test_' + cond], args)
+            result = actor.data.classification_metrics(records)
+            scores[cond] = result
+            test_history.append(dict(epoch=epoch, condition=cond, accuracy=result['accuracy'],
+                                     loss=result['loss'], correct=result['correct'], total=result['total']))
+            if epoch == args.epochs:
+                actor.data.write_csv(folder / f'test_{cond}.csv', records)
+        actor.data.write_csv(folder / 'test_by_epoch.csv', test_history)
         schedule.step()
         print(f'Fold {fold}, epoch {epoch}: training accuracy {metrics["accuracy"]:.3f}', flush=True)
     torch.save(model.state_dict(), folder / 'final.pth')
-    scores = {}
-    for cond in actor.TEST:
-        records = actor.run_pass(model, loaders['test_' + cond], args)
-        actor.data.write_csv(folder / f'test_{cond}.csv', records)
-        scores[cond] = actor.data.classification_metrics(records)
     actor.save_json(folder / 'test_metrics.json', scores)
     explain(model, loaders, splits['test'], folder, args.device)
     return scores
