@@ -107,6 +107,8 @@ def train_fold(args, groups, fold, rows, folder):
             if epoch == args.epochs:
                 actor.data.write_csv(folder / f'test_{cond}.csv', records)
         actor.data.write_csv(folder / 'test_by_epoch.csv', test_history)
+        if args.explain_each_epoch and epoch < args.epochs:
+            explain(model, loaders, splits['test'], folder / f'epoch_{epoch:03d}', args.device)
         schedule.step()
         print(f'Fold {fold}, epoch {epoch}: training accuracy {metrics["accuracy"]:.3f}', flush=True)
     torch.save(model.state_dict(), folder / 'final.pth')
@@ -134,6 +136,8 @@ def main():
     for name in ('video-root', 'audio-root', 'output-dir'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--checkpoint')
+    parser.add_argument('--explain-each-epoch', action='store_true',
+                        help='Save per-trial explanation matrices after every epoch.')
     devices = parser.add_mutually_exclusive_group()
     devices.add_argument('--device', default='cuda:0')
     devices.add_argument('--fold-gpus', type=int, nargs=3, metavar=('GPU1', 'GPU2', 'GPU3'),
