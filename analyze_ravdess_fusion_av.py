@@ -31,14 +31,15 @@ def similarity_rows(folder, trials, fold, epoch, key):
             raise ValueError(f'Trial or label mismatch in {folder / cond}')
         indices[cond] = index.heatmap
     for trial, label in trials.label.items():
-        av = load_map(folder / 'both', indices['both'][trial], key)
-        for cond in ('audio_neutral', 'video_noise'):
-            other = load_map(folder / cond, indices[cond][trial], key)
-            if av.shape != other.shape:
+        maps = {name: load_map(folder / cond, indices[cond][trial], key)
+                for cond, name in CONDITIONS.items()}
+        for left, right in [('AO', 'AV'), ('VO', 'AV'), ('AO', 'VO')]:
+            a, b = maps[left], maps[right]
+            if a.shape != b.shape:
                 raise ValueError(f'Mismatched heatmap grids for {trial}')
-            denom = np.linalg.norm(av) * np.linalg.norm(other)
-            cosine = np.clip(np.vdot(av, other) / denom, -1., 1.) if denom else np.nan
-            yield (fold, epoch, trial, label, CONDITIONS[cond] + '–AV', cosine)
+            denom = np.linalg.norm(a) * np.linalg.norm(b)
+            cosine = np.clip(np.vdot(a, b) / denom, -1., 1.) if denom else np.nan
+            yield (fold, epoch, trial, label, f'{left}–{right}', cosine)
 
 
 def summarize(frame, groups, value):
