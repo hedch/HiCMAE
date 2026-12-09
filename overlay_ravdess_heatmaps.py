@@ -31,8 +31,9 @@ def overlay_frames(frames, signed):
         # Blue through white to red.
         rgb = np.stack([2 * strength, 1 - np.abs(2 * strength - 1),
                         2 * (1 - strength)], axis=-1).clip(0, 1)
-        for frame in frames[2 * step:2 * step + 2]:
-            yield np.rint(255 * (0.5 * frame + 0.5 * rgb)).clip(0, 255).astype(np.uint8)
+        # Each tubelet jointly encodes two sampled frames. Display its first frame.
+        frame = frames[2 * step]
+        yield np.rint(255 * (0.5 * frame + 0.5 * rgb)).clip(0, 255).astype(np.uint8)
 
 
 def export_condition(source, destination, condition, config):
@@ -56,7 +57,7 @@ def export_condition(source, destination, condition, config):
         folder = destination / path.stem
         folder.mkdir(parents=True, exist_ok=True)
         for number, image in enumerate(overlay_frames(frames, signed), start=1):
-            Image.fromarray(image).save(folder / f'frame_{number:02d}.png')
+            Image.fromarray(image).save(folder / f'heatmap_{number:02d}_frame_{2 * number - 1:02d}.png')
     print(f'{destination}: {len(rows)} trials', flush=True)
 
 
@@ -70,7 +71,7 @@ def main():
     config.device = 'cpu'
     if not 1 <= args.epoch <= config.epochs:
         parser.error(f'Epoch must be between 1 and {config.epochs}.')
-    output = root / 'overlays' / f'epoch_{args.epoch:03d}'
+    output = root / 'overlays' / 'one_per_tubelet' / f'epoch_{args.epoch:03d}'
     jobs = []
     for fold in range(1, 7):
         base = root / f'fold_{fold:02d}'
