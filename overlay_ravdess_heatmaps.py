@@ -1,0 +1,88 @@
+"""Export 160 x 160 RGB overlays from saved six-fold fusion explanations."""
+import argparse
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+from scipy.ndimage import map_coordinates
+
+from run_ravdess_indicator_mlp import TEST_CONDITIONS, make_loaders
+
+
+# Pixel centers 0..159 put the 16-pixel patch centers at 7.5, 23.5, ..., 151.5.
+axis = (np.arange(160, dtype=float) - 7.5) / 16
+GRID = np.asarray(np.meshgrid(axis, axis, indexing='ij'))
+
+
+def overlay_frames(frames, signed):
+    if frames.shape != (16, 160, 160, 3) or signed.shape != (8, 10, 10):
+        raise ValueError(f'Unexpected frame or heatmap shape: {frames.shape}, {signed.shape}')
+    if not np.isfinite(signed).all():
+        raise ValueError('Nonfinite heatmap values')
+    positive = np.maximum(signed.astype(float), 0)
+    peak = positive.max()
+    if peak > 0:
+        positive /= peak
+    for step, patch in enumerate(positive):
+        # Cubic spline through patch centers. Bound interpolation overshoot.
+        strength = np.clip(map_coordinates(patch, GRID, order=3, mode='nearest'), 0, 1)
+        # Blue through white to red.
+        rgb = np.stack([2 * strength, 1 - np.abs(2 * strength - 1),
+                        2 * (1 - strength)], axis=-1).clip(0, 1)
+        for frame in frames[2 * step:2 * step + 2]:
+            yield np.rint(255 * (0.5 * frame + 0.5 * rgb)).clip(0, 255).astype(np.uint8)
+
+
+def export_condition(source, destination, condition, config):
+    with (source / 'single_head_retest.csv').open(encoding='utf-8-sig', newline='') as handle:
+        rows = list(csv.DictReader(handle))
+    if not rows:
+        raise ValueError(f'Empty trial index in {source}')
+    for row in rows:
+        row['noise_seed'] = int(row['noise_seed'])
+        row['label'] = int(row['label'])
+        row['condition'] = condition
+    dataset = make_loaders({'test': rows}, config)['test_' + condition].dataset
+    for index, row in enumerate(rows):
+        path = source / row['heatmap']
+        with np.load(path, allow_pickle=False) as maps:
+            signed = maps['signed']
+        video = dataset[index][0]
+        # Undo ImageNet normalization after the original crop and resize.
+        frames = video.permute(1, 2, 3, 0).numpy()
+        frames = np.clip(frames * [.229, .224, .225] + [.485, .456, .406], 0, 1)
+        folder = destination / path.stem
+        folder.mkdir(parents=True, exist_ok=True)
+        for number, image in enumerate(overlay_frames(frames, signed), start=1):
+            Image.fromarray(image).save(folder / f'frame_{number:02d}.png')
+    print(f'{destination}: {len(rows)} trials', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
+    parser.add_argument('--epoch', type=int, required=True)
+    args = parser.parse_args()
+    root = args.run_dir
+    config = argparse.Namespace(**json.loads((root / 'experiment.json').read_text(encoding='utf-8')))
+    config.device = 'cpu'
+    if not 1 <= args.epoch <= config.epochs:
+        parser.error(f'Epoch must be between 1 and {config.epochs}.')
+    output = root / 'overlays' / f'epoch_{args.epoch:03d}'
+    jobs = []
+    for fold in range(1, 7):
+        base = root / f'fold_{fold:02d}'
+        parent = base if args.epoch == config.epochs else base / f'epoch_{args.epoch:03d}'
+        for condition in TEST_CONDITIONS:
+            source = parent / 'explanations' / condition
+            if not (source / 'single_head_retest.csv').is_file():
+                parser.error(f'Missing explanations in {source}. Earlier epochs require --explain-each-epoch.')
+            jobs.append((source, output / base.name / condition, condition))
+    for source, destination, condition in jobs:
+        export_condition(source, destination, condition, config)
+
+
+if __name__ == '__main__':
+    main()
