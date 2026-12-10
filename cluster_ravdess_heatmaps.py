@@ -173,6 +173,8 @@ def fit_wasserstein(x):
     second = rng.choice(len(unique), p=weights/weights.sum())
     centers = unique[[first, second]]
     previous = None
+    last_objective = None
+    stable_steps = 0
     best, loss = None, np.inf
     for step in range(30):
         d = np.column_stack([w2_squared(unique, c) for c in centers])
@@ -184,8 +186,20 @@ def fit_wasserstein(x):
         if step and objective < loss:
             best, loss = centers.copy(), objective
         if np.array_equal(labels, previous):
+            print('Stopping: cluster assignments unchanged.', flush=True)
             return centers
+        if last_objective is not None:
+            change = (abs(objective - last_objective) / last_objective
+                      if last_objective > 0 else (0.0 if objective == 0 else np.inf))
+            stable_steps = stable_steps + 1 if change < 1e-4 else 0
+            print(f'Absolute relative change: {change:.6%} (streak {stable_steps}/2)', flush=True)
+            if stable_steps >= 2:
+                print('Stopping: change below 0.01% for two consecutive iterations.', flush=True)
+                return centers
+        last_objective = objective
         previous = labels
+        if step == 29:
+            break
         centers = np.stack([barycenter(unique[labels == k], counts[labels == k])
                             for k in range(2)])
     print('Iteration limit reached. Using lowest-loss fitted centers.')
