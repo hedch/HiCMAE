@@ -1,4 +1,4 @@
-"""Cluster all eight ReLU video maps for one epoch of a six-fold RAVDESS fusion run."""
+"""Cluster all eight ReLU video maps for one or two epochs of a six-fold RAVDESS fusion run."""
 import argparse
 import csv
 import json
@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 from scipy.ndimage import map_coordinates
+from scipy.stats import ttest_rel
 from sklearn.cluster import KMeans
 
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
@@ -126,21 +127,56 @@ def summarize(trials, emotions, out):
               .agg(actor_mean='mean', valid_trials='count').reset_index())
     actors.to_csv(out / 'actor_means.csv', index=False, na_rep='NA')
     stats = (actors.groupby(['emotion', 'condition']).actor_mean
-             .agg(mean='mean', sd='std', n_actors='count').reset_index())
+             .agg(mean='mean', sd='std', sem='sem', n_actors='count').reset_index())
     stats.to_csv(out / 'summary.csv', index=False, na_rep='NA')
     if stats.n_actors.min() < 24:
         raise ValueError('Some actors have no defined score in a cell. See actor_means.csv.')
-    fig, ax = plt.subplots(figsize=(11, 5.8))
+    fig, ax = plt.subplots(figsize=(14, 7))
     x = np.arange(len(emotions))
     for offset, condition, color in zip([-1, 0, 1], CONDITIONS.values(), ['#009E73', '#D55E00', '#0072B2']):
         table = stats[stats.condition == condition].set_index('emotion').loc[emotions]
-        ax.bar(x + offset * .25, table['mean'], width=.25, yerr=table.sd,
+        ax.bar(x + offset * .25, table['mean'], width=.25, yerr=table["sem"],
                capsize=4, label=condition, color=color)
+    tests = []
+    low = min(0, (stats['mean'] - stats['sem']).min())
+    high = max(0, (stats['mean'] + stats['sem']).max())
+    step = max(high - low, .01) * .11
+    conditions = list(CONDITIONS.values())
+    for i, emotion in enumerate(emotions):
+        wide = actors[actors.emotion == emotion].pivot(index='actor', columns='condition', values='actor_mean')
+        rows = []
+        for a, b in [(0, 1), (1, 2), (0, 2)]:
+            left, right = conditions[a], conditions[b]
+            delta = wide[left] - wide[right]
+            t, p = ttest_rel(wide[left], wide[right]) if delta.nunique() > 1 else (np.nan, np.nan)
+            rows.append(dict(epoch=trials.epoch.iloc[0], emotion=emotion, first=left, second=right,
+                             mean_difference=delta.mean(), n=len(delta), df=len(delta)-1, t=t, p_raw=p))
+        # Holm correction over the three planned contrasts per emotion.
+        bound = 0.
+        for rank, row in enumerate(sorted(rows, key=lambda r: np.nan_to_num(r['p_raw'], nan=1.))):
+            p = row['p_raw']
+            if np.isfinite(p):
+                bound = max(bound, min(1., (3-rank)*p))
+            row['p_holm'] = bound if np.isfinite(p) else np.nan
+        tests.extend(rows)
+        cell = stats[stats.emotion == emotion]
+        y = max(0, (cell['mean'] + cell['sem']).max())
+        for row in rows:
+            p = row['p_holm']
+            stars = '*' * sum(p < threshold for threshold in (.05, .01, .001))
+            if stars:
+                y += step
+                l, r = [i + .25*(conditions.index(row[k])-1) for k in ('first', 'second')]
+                ax.plot([l,l,r,r], [y-step*.18,y,y,y-step*.18], color='black', lw=1)
+                ax.text((l+r)/2, y, stars, ha='center', va='bottom', fontsize=12)
+    pd.DataFrame(tests).to_csv(out / 'paired_tests.csv', index=False, na_rep='NA')
+    ax.set_ylim(low-step, high+4*step)
+    ax.set_xlabel('Emotion')
     ax.axhline(0, color='#394655', linewidth=.9)
     ax.set_xticks(x)
     ax.set_xticklabels([e.capitalize() for e in emotions])
-    ax.set(xlabel='Emotion', ylabel='Normalized cosine difference (center 1 minus center 2)',
-           title=f"Epoch {trials.epoch.iloc[0]} · Mean ± SD across 24 actors")
+    ax.set(xlabel='Emotion\nPaired tests, Holm adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized cosine difference (center 1 minus center 2)',
+           title=f"Epoch {trials.epoch.iloc[0]} · Mean ± SEM across 24 actors")
     ax.legend(ncol=3, loc='upper left', bbox_to_anchor=(1, 1))
     fig.tight_layout()
     fig.savefig(out / 'normalized_difference.png', dpi=200)
@@ -161,54 +197,66 @@ def summarize_correctness(trials, emotions, out):
         stats[col] = stats[col].fillna(0).astype(int)
     stats.to_csv(out / 'summary_by_correctness.csv', na_rep='NA')
 
-    fig, axes = plt.subplots(3, 1, figsize=(12, 11), sharex=True, sharey=True)
+
+def class_counts(trials, emotions, out):
+    # Include actors who have no trials in a class, or no correct responses.
+    keys = ['condition', 'emotion', 'center_class']
+    grid = pd.MultiIndex.from_product(
+        [CONDITIONS.values(), emotions, [1, 2], sorted(trials.actor.unique())],
+        names=keys + ['actor'])
+    counts = (trials.groupby(keys + ['actor']).correct
+              .agg(correct_trials='sum', assigned_trials='size').reindex(grid, fill_value=0))
+    counts.to_csv(out / 'actor_class_counts.csv')
+    stats = counts.groupby(level=keys).correct_trials.agg(['mean', 'sem', 'count'])
+    stats.to_csv(out / 'correct_trials_by_class.csv')
+    fig, axes = plt.subplots(3, 1, figsize=(12, 10), sharex=True, sharey=True)
     x = np.arange(len(emotions))
     for ax, condition in zip(axes, CONDITIONS.values()):
-        ax.axhline(0, color='#394655', linewidth=.9)
         ax.set_title(condition, loc='left', fontweight='bold')
-        for offset, outcome, color in zip([-.19, .19], outcomes, ['#00796B', '#C45828']):
-            group = stats.loc[condition].xs(outcome, level='correctness').loc[emotions]
-            pos = x + offset
-            ax.bar(pos, group['mean'], width=.36, label=outcome, color=color)
-            # Sample SD requires at least two contributing actors.
-            mask = group.n_actors.to_numpy() >= 2
-            if mask.any():
-                ax.errorbar(pos[mask], group['mean'].to_numpy()[mask], yerr=group.sd.to_numpy()[mask],
-                            fmt='none', color='#233445', capsize=4)
-            for center, row in zip(pos, group.itertuples()):
-                ax.text(center, .97, f'n={row.n_actors}', transform=ax.get_xaxis_transform(),
-                        ha='center', va='top', color=color, fontsize=9)
-        ax.margins(y=.23)
+        for k, offset, color in [(1, -.19, '#00796B'), (2, .19, '#C45828')]:
+            group = stats.loc[condition].xs(k, level='center_class').loc[emotions]
+            ax.bar(x+offset, group['mean'], width=.36, yerr=group['sem'], capsize=4,
+                   label=f'Class {k}', color=color)
     axes[-1].set_xticks(x)
     axes[-1].set_xticklabels([e.capitalize() for e in emotions])
-    axes[1].set_ylabel('Normalized cosine difference (center 1 minus center 2)')
-    fig.suptitle(f"Epoch {trials.epoch.iloc[0]} · Mean ± SD across contributing actors", fontsize=15)
+    axes[1].set_ylabel('Correct trials per actor')
+    fig.suptitle(f"Epoch {trials.epoch.iloc[0]} · Correct trials by class · Mean ± SEM across 24 actors")
     fig.legend(*axes[0].get_legend_handles_labels(), loc='upper center', ncol=2,
-               bbox_to_anchor=(.5, .955), frameon=False)
+               bbox_to_anchor=(.5, .96), frameon=False)
     fig.tight_layout(rect=(0, 0, 1, .93))
-    fig.savefig(out / 'normalized_difference_by_correctness.png', dpi=200)
+    fig.savefig(out / 'correct_trials_by_class.png', dpi=200)
     plt.close(fig)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
-    parser.add_argument('--epoch', type=int, required=True)
+    parser.add_argument('--epoch', nargs='+', type=int, required=True)
     args = parser.parse_args()
     config = json.loads((args.run_dir / 'experiment.json').read_text(encoding='utf-8'))
-    if not 1 <= args.epoch <= config['epochs']:
-        parser.error(f"Choose an epoch from 1 to {config['epochs']}.")
-    trials, maps = read_trials(args.run_dir, args.epoch, config)
-    centers, frames = cluster_and_score(trials, maps)
-    out = args.run_dir / 'analysis' / 'all_heatmap_clusters' / f'epoch_{args.epoch:03d}'
-    out.mkdir(parents=True, exist_ok=True)
-    save_centers(centers, out)
-    frames.to_csv(out / 'tubelets.csv', index=False, na_rep='NA')
-    print('Tubelets with undefined cosine scores:', frames.norm_diff.isna().sum())
-    print('Trials with undefined cosine scores:', trials.norm_diff.isna().sum())
-    summarize_correctness(trials, config['emotions'], out)
-    summarize(trials, config['emotions'], out)
-    print('Results:', out)
+    epochs = sorted(args.epoch)
+    if len(epochs) > 2 or len(set(epochs)) != len(epochs) or not 1 <= epochs[0] <= epochs[-1] <= config['epochs']:
+        parser.error(f"Choose one or two distinct epochs from 1 to {config['epochs']}.")
+    tables, arrays = zip(*(read_trials(args.run_dir, e, config) for e in epochs))
+    trials = pd.concat(tables, ignore_index=True)
+    centers, frames = cluster_and_score(trials, np.concatenate(arrays, axis=0))
+    d = trials.norm_diff
+    trials['center_class'] = pd.array(np.select([d > 0, d < 0], [1, 2], default=np.nan), dtype='Int64')
+    base = args.run_dir / 'analysis' / 'all_heatmap_clusters'
+    joint = len(epochs) == 2
+    base /= (f'joint_{epochs[0]:03d}_{epochs[1]:03d}' if joint else f'epoch_{epochs[0]:03d}')
+    base.mkdir(parents=True, exist_ok=True)
+    save_centers(centers, base)
+    for epoch in epochs:
+        out = base / f'epoch_{epoch:03d}' if joint else base
+        out.mkdir(parents=True, exist_ok=True)
+        subset = trials[trials.epoch == epoch].copy()
+        frames[frames.epoch == epoch].to_csv(out / 'tubelets.csv', index=False, na_rep='NA')
+        print('Epoch', epoch, 'unclassified trials (zero or undefined):', subset.center_class.isna().sum())
+        summarize(subset, config['emotions'], out)
+        summarize_correctness(subset, config['emotions'], out)
+        class_counts(subset, config['emotions'], out)
+        print('Results:', out)
 
 
 if __name__ == '__main__':
