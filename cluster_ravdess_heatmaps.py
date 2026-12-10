@@ -37,6 +37,10 @@ def read_trials(root, epoch, config):
             index = folder / 'single_head_retest.csv'
             if not index.exists():
                 raise FileNotFoundError(f'Missing {index}. Earlier epochs require saved explanations.')
+            test_path = base / f'test_{directory}.csv'
+            predictions = None
+            if epoch == config['epochs'] and test_path.exists():
+                predictions = pd.read_csv(test_path).set_index('video', verify_integrity=True)
             with index.open(encoding='utf-8-sig', newline='') as handle:
                 for row in csv.DictReader(handle):
                     path = folder / row['heatmap']
@@ -45,9 +49,21 @@ def read_trials(root, epoch, config):
                     label = int(row['label'])
                     if label not in range(len(emotions)):
                         raise ValueError(f'Invalid emotion label in {index}')
+                    # Earlier epochs store the original model prediction alongside the retest.
+                    if predictions is None:
+                        prediction = int(row['original_prediction'])
+                    else:
+                        trial = predictions.loc[row['video']]
+                        if int(trial['label']) != label:
+                            raise ValueError(f"Label mismatch for {row['video']} in {test_path}")
+                        prediction = int(trial['prediction'])
+                    retest = int(row['prediction'])
                     records.append(dict(epoch=epoch, fold=fold, actor=int(row['actor']),
                                         emotion=emotions[label], condition=condition,
                                         video=row['video'], heatmap=row['heatmap'],
+                                        prediction=prediction, correct=int(prediction == label),
+                                        correctness='Correct' if prediction == label else 'Incorrect',
+                                        retest_prediction=retest, retest_correct=int(retest == label),
                                         tubelet=step, relu_sum=vector.sum()))
                     vectors.append(vector)
     trials = pd.DataFrame(records)
@@ -125,6 +141,49 @@ def summarize(trials, emotions, out):
     plt.close(fig)
 
 
+def summarize_correctness(trials, emotions, out):
+    keys = ['condition', 'emotion', 'correctness']
+    actors = (trials.groupby(keys + ['actor']).norm_diff
+              .agg(actor_mean='mean', valid_trials='count', total_trials='size').reset_index())
+    actors.to_csv(out / 'actor_means_by_correctness.csv', index=False, na_rep='NA')
+    outcomes = ['Correct', 'Incorrect']
+    index = pd.MultiIndex.from_product([CONDITIONS.values(), emotions, outcomes], names=keys)
+    stats = actors.groupby(keys).agg(
+        mean=('actor_mean', 'mean'), sd=('actor_mean', 'std'), n_actors=('actor_mean', 'count'),
+        valid_trials=('valid_trials', 'sum'), total_trials=('total_trials', 'sum')).reindex(index)
+    for col in ['n_actors', 'valid_trials', 'total_trials']:
+        stats[col] = stats[col].fillna(0).astype(int)
+    stats.to_csv(out / 'summary_by_correctness.csv', na_rep='NA')
+
+    fig, axes = plt.subplots(3, 1, figsize=(12, 11), sharex=True, sharey=True)
+    x = np.arange(len(emotions))
+    for ax, condition in zip(axes, CONDITIONS.values()):
+        ax.axhline(0, color='#394655', linewidth=.9)
+        ax.set_title(condition, loc='left', fontweight='bold')
+        for offset, outcome, color in zip([-.19, .19], outcomes, ['#00796B', '#C45828']):
+            group = stats.loc[condition].xs(outcome, level='correctness').loc[emotions]
+            pos = x + offset
+            ax.bar(pos, group['mean'], width=.36, label=outcome, color=color)
+            # Sample SD requires at least two contributing actors.
+            mask = group.n_actors.to_numpy() >= 2
+            if mask.any():
+                ax.errorbar(pos[mask], group['mean'].to_numpy()[mask], yerr=group.sd.to_numpy()[mask],
+                            fmt='none', color='#233445', capsize=4)
+            for center, row in zip(pos, group.itertuples()):
+                ax.text(center, .97, f'n={row.n_actors}', transform=ax.get_xaxis_transform(),
+                        ha='center', va='top', color=color, fontsize=9)
+        ax.margins(y=.23)
+    axes[-1].set_xticks(x)
+    axes[-1].set_xticklabels([e.capitalize() for e in emotions])
+    axes[1].set_ylabel('Normalized cosine difference (center 1 minus center 2)')
+    fig.suptitle(f"Epoch {trials.epoch.iloc[0]} · Mean ± SD across contributing actors", fontsize=15)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc='upper center', ncol=2,
+               bbox_to_anchor=(.5, .955), frameon=False)
+    fig.tight_layout(rect=(0, 0, 1, .93))
+    fig.savefig(out / 'normalized_difference_by_correctness.png', dpi=200)
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
@@ -139,6 +198,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     save_centers(centers, out)
     print('Trials with undefined cosine scores:', trials.norm_diff.isna().sum())
+    summarize_correctness(trials, config['emotions'], out)
     summarize(trials, config['emotions'], out)
     print('Results:', out)
 
