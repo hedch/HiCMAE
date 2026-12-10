@@ -1,4 +1,4 @@
-"""Fit Euclidean K-means centers on the latest requested epoch and score all requested RAVDESS heatmaps."""
+"""Fit Wasserstein K-means centers on the latest requested epoch and score all requested RAVDESS heatmaps."""
 import argparse
 import csv
 import json
@@ -12,7 +12,7 @@ import pandas as pd
 from PIL import Image
 from scipy.ndimage import map_coordinates
 from scipy.stats import ttest_rel
-from sklearn.cluster import KMeans
+import ot  # python -m pip install "POT>=0.9.5"
 from scipy.spatial.distance import cdist
 
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
@@ -75,23 +75,83 @@ def read_trials(root, epoch, config):
     return trials, np.stack(vectors)
 
 
+# Squared Euclidean ground cost in patch units, not flattened pixel indices.
+GRID = np.indices((10, 10)).reshape(2, -1).T
+COST = cdist(GRID, GRID, metric='sqeuclidean')
+
+
+def w2_squared(x, center):
+    """Exact discrete W2 squared, with repeated maps solved only once."""
+    return np.array([ot.emd2(p, center, COST) for p in x]).clip(min=0)
+
+
+def barycenter(x, counts):
+    """Approximate W2 barycenter on the patch grid using debiased Sinkhorn."""
+    if len(x) == 1:
+        return x[0].copy()
+    # POT uses unit-square coordinates. Set regularization to one patch squared.
+    bar = ot.bregman.convolutional_barycenter2d_debiased(
+        x.reshape(-1, 10, 10), reg=1/81, weights=counts/counts.sum(),
+        numItermax=500, stopThr=1e-4, stabThr=1e-100).ravel()
+    if not np.isfinite(bar).all() or bar.sum() <= 0:
+        raise ValueError('Invalid Wasserstein barycenter')
+    return np.ascontiguousarray(bar / bar.sum())
+
+
+def fit_wasserstein(x):
+    # Multiplicities preserve the weight of every reference tubelet.
+    unique, counts = np.unique(x, axis=0, return_counts=True)
+    if len(unique) < 2:
+        raise ValueError('Need two distinct normalized maps in the reference epoch.')
+    rng = np.random.default_rng(42)
+    first = rng.choice(len(unique), p=counts/counts.sum())
+    weights = counts * w2_squared(unique, unique[first])
+    if weights.sum() <= 0:
+        raise ValueError('Reference maps have no measurable spatial separation.')
+    second = rng.choice(len(unique), p=weights/weights.sum())
+    centers = unique[[first, second]]
+    previous = None
+    best, loss = None, np.inf
+    for step in range(30):
+        d = np.column_stack([w2_squared(unique, c) for c in centers])
+        labels = d.argmin(axis=1)
+        if labels.min() == labels.max():
+            raise ValueError('Wasserstein clustering produced an empty cluster.')
+        objective = np.average(d.min(axis=1), weights=counts)
+        print(f'Wasserstein iteration {step+1}: mean squared W2 = {objective:.6g}', flush=True)
+        if step and objective < loss:
+            best, loss = centers.copy(), objective
+        if np.array_equal(labels, previous):
+            return centers
+        previous = labels
+        centers = np.stack([barycenter(unique[labels == k], counts[labels == k])
+                            for k in range(2)])
+    print('Iteration limit reached. Using lowest-loss fitted centers.')
+    return best
+
+
 def cluster_and_score(trials, maps):
     vectors = maps.reshape(-1, 100)
     frames = trials.loc[trials.index.repeat(8)].reset_index(drop=True)
     frames['tubelet'] = np.tile(np.arange(1, 9), len(trials))
     frames['relu_sum'] = vectors.sum(axis=1)
-    # Fit raw ReLU maps only on the latest epoch. Zero maps have valid distances.
-    reference = frames.epoch.eq(frames.epoch.max()).to_numpy()
-    fit = vectors[reference]
-    if len(fit) < 2 or np.all(fit == fit[0]):
-        raise ValueError('Need two distinct heatmaps in the reference epoch.')
-    model = KMeans(n_clusters=2, random_state=42, n_init=30).fit(fit)
-    centers = model.cluster_centers_
-    # Class 1 has the smaller total activation, class 2 the larger.
-    centers = centers[np.argsort(centers.sum(axis=1), kind='stable')]
-    distances = cdist(vectors, centers, metric='euclidean')
-    d1, d2 = distances.T
-    frames['cluster'] = distances.argmin(axis=1) + 1
+    mass = vectors.sum(axis=1)
+    valid = mass > 0
+    reference = frames.epoch.eq(frames.epoch.max()).to_numpy() & valid
+    unit = np.zeros_like(vectors, dtype=np.float64)
+    unit[valid] = vectors[valid] / mass[valid, None]
+    centers = fit_wasserstein(unit[reference])
+    unique, inverse = np.unique(unit[valid], axis=0, return_inverse=True)
+    distances = np.full((len(frames), 2), np.nan)
+    distances[valid] = np.sqrt(np.column_stack(
+        [w2_squared(unique, c) for c in centers]))[inverse.ravel()]
+    # Both centers have unit mass. Order by raw reference member activation.
+    labels = distances[reference].argmin(axis=1)
+    raw = [mass[reference][labels == k].mean() for k in range(2)]
+    order = np.argsort(raw, kind='stable')
+    centers = centers[order]
+    d1, d2 = distances[:, order].T
+    frames['cluster'] = pd.array(np.where(valid, np.where(d1 <= d2, 1, 2), np.nan), dtype='Int64')
     frames['dist1'], frames['dist2'] = d1, d2
     # Smaller distance means greater similarity. Positive scores favor center 1.
     frames['norm_diff'] = np.divide(d2 - d1, d1 + d2,
@@ -173,7 +233,7 @@ def summarize(trials, emotions, out):
     ax.axhline(0, color='#394655', linewidth=.9)
     ax.set_xticks(x)
     ax.set_xticklabels([e.capitalize() for e in emotions])
-    ax.set(xlabel='Emotion\nPaired tests, Holm adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized Euclidean distance difference (d₂ − d₁) / (d₁ + d₂)',
+    ax.set(xlabel='Emotion\nPaired tests, Holm adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized Wasserstein distance difference (d₂ − d₁) / (d₁ + d₂)',
            title=f"Epoch {trials.epoch.iloc[0]} · Mean ± SEM across 24 actors")
     ax.legend(ncol=3, loc='upper left', bbox_to_anchor=(1, 1))
     fig.tight_layout()
@@ -240,7 +300,7 @@ def main():
     centers, frames = cluster_and_score(trials, np.concatenate(arrays, axis=0))
     d = trials.norm_diff
     trials['center_class'] = pd.array(np.select([d > 0, d < 0], [1, 2], default=np.nan), dtype='Int64')
-    base = args.run_dir / 'analysis' / 'all_heatmap_clusters'
+    base = args.run_dir / 'analysis' / 'all_heatmap_clusters' / 'wasserstein'
     joint = len(epochs) == 2
     base /= (f'joint_{epochs[0]:03d}_{epochs[1]:03d}' if joint else f'epoch_{epochs[0]:03d}')
     base.mkdir(parents=True, exist_ok=True)
