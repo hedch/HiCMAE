@@ -1,4 +1,4 @@
-"""Cluster peak ReLU video maps for one epoch of a six-fold RAVDESS fusion run."""
+"""Cluster all eight ReLU video maps for one epoch of a six-fold RAVDESS fusion run."""
 import argparse
 import csv
 import json
@@ -16,13 +16,10 @@ from sklearn.cluster import KMeans
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 
 
-def peak_map(signed):
+def trial_maps(signed):
     if signed.shape != (8, 10, 10) or not np.isfinite(signed).all():
         raise ValueError('Expected a finite 8 x 10 x 10 signed array')
-    positive = np.maximum(signed.astype(np.float64), 0)
-    sums = positive.sum(axis=(1, 2))
-    step = int(sums.argmax())  # First maximum wins ties.
-    return step + 1, positive[step].ravel()
+    return np.maximum(signed.astype(np.float64), 0).reshape(8, 100)
 
 
 def read_trials(root, epoch, config):
@@ -45,7 +42,7 @@ def read_trials(root, epoch, config):
                 for row in csv.DictReader(handle):
                     path = folder / row['heatmap']
                     with np.load(path, allow_pickle=False) as archive:
-                        step, vector = peak_map(archive['signed'])
+                        maps = trial_maps(archive['signed'])
                     label = int(row['label'])
                     if label not in range(len(emotions)):
                         raise ValueError(f'Invalid emotion label in {index}')
@@ -63,9 +60,8 @@ def read_trials(root, epoch, config):
                                         video=row['video'], heatmap=row['heatmap'],
                                         prediction=prediction, correct=int(prediction == label),
                                         correctness='Correct' if prediction == label else 'Incorrect',
-                                        retest_prediction=retest, retest_correct=int(retest == label),
-                                        tubelet=step, relu_sum=vector.sum()))
-                    vectors.append(vector)
+                                        retest_prediction=retest, retest_correct=int(retest == label)))
+                    vectors.append(maps)
     trials = pd.DataFrame(records)
     expected = pd.MultiIndex.from_product([range(1, 25), emotions, CONDITIONS.values()])
     counts = trials.groupby(['actor', 'emotion', 'condition']).size()
@@ -77,27 +73,37 @@ def read_trials(root, epoch, config):
     return trials, np.stack(vectors)
 
 
-def cluster_and_score(trials, vectors):
+def cluster_and_score(trials, maps):
+    vectors = maps.reshape(-1, 100)
+    frames = trials.loc[trials.index.repeat(8)].reset_index(drop=True)
+    frames['tubelet'] = np.tile(np.arange(1, 9), len(trials))
+    frames['relu_sum'] = vectors.sum(axis=1)
     # Use original nonnegative magnitudes for Euclidean k-means.
     norms = np.linalg.norm(vectors, axis=1)
     valid = norms > 0
     if valid.sum() < 2 or np.all(vectors[valid] == vectors[valid][0]):
         raise ValueError('Need two distinct nonzero maps for clustering.')
-    model = KMeans(n_clusters=2, random_state=42, n_init=30).fit(vectors[valid])
+    model = KMeans(n_clusters=2, random_state=42, n_init=30).fit(vectors)
     # Average assigned maps directly to avoid roundoff from k-means centering.
-    centers = np.stack([vectors[valid][model.labels_ == i].mean(axis=0) for i in range(2)])
+    centers = np.stack([vectors[model.labels_ == i].mean(axis=0) for i in range(2)])
     order = np.argsort(-centers.sum(axis=1), kind='stable')
     centers = centers[order]
-    trials['cluster'] = pd.Series(pd.NA, index=trials.index, dtype='Int64')
-    trials.loc[valid, 'cluster'] = np.argsort(order)[model.labels_] + 1
+    frames['cluster'] = np.argsort(order)[model.labels_] + 1
+    if np.any(centers.sum(axis=1) == 0):
+        raise ValueError('An all-zero cluster center has undefined cosine similarity.')
     unit_centers = centers / np.linalg.norm(centers, axis=1, keepdims=True)
-    cosine = np.full((len(trials), 2), np.nan)
+    cosine = np.full((len(frames), 2), np.nan)
     cosine[valid] = np.clip((vectors[valid] / norms[valid, None]) @ unit_centers.T, 0, 1)
-    trials['cos1'], trials['cos2'] = cosine.T
+    frames['cos1'], frames['cos2'] = cosine.T
     denominator = np.abs(cosine.sum(axis=1))
-    trials['norm_diff'] = np.divide(cosine[:, 0] - cosine[:, 1], denominator,
-                                    out=np.full(len(trials), np.nan), where=denominator > 0)
-    return centers.reshape(2, 10, 10)
+    frames['norm_diff'] = np.divide(cosine[:, 0] - cosine[:, 1], denominator,
+                                    out=np.full(len(frames), np.nan), where=denominator > 0)
+    # Average the normalized differences, giving each defined tubelet equal weight.
+    grouped = frames.groupby(frames.index // 8)
+    for column in ('cos1', 'cos2', 'norm_diff'):
+        trials[column] = grouped[column].mean().to_numpy()
+    trials['valid_tubelets'] = grouped.norm_diff.count().to_numpy()
+    return centers.reshape(2, 10, 10), frames
 
 
 def save_centers(centers, out):
@@ -192,11 +198,13 @@ def main():
     config = json.loads((args.run_dir / 'experiment.json').read_text(encoding='utf-8'))
     if not 1 <= args.epoch <= config['epochs']:
         parser.error(f"Choose an epoch from 1 to {config['epochs']}.")
-    trials, vectors = read_trials(args.run_dir, args.epoch, config)
-    centers = cluster_and_score(trials, vectors)
-    out = args.run_dir / 'analysis' / 'peak_heatmap_clusters' / f'epoch_{args.epoch:03d}'
+    trials, maps = read_trials(args.run_dir, args.epoch, config)
+    centers, frames = cluster_and_score(trials, maps)
+    out = args.run_dir / 'analysis' / 'all_heatmap_clusters' / f'epoch_{args.epoch:03d}'
     out.mkdir(parents=True, exist_ok=True)
     save_centers(centers, out)
+    frames.to_csv(out / 'tubelets.csv', index=False, na_rep='NA')
+    print('Tubelets with undefined cosine scores:', frames.norm_diff.isna().sum())
     print('Trials with undefined cosine scores:', trials.norm_diff.isna().sum())
     summarize_correctness(trials, config['emotions'], out)
     summarize(trials, config['emotions'], out)
