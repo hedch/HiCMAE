@@ -87,7 +87,8 @@ def cluster_and_score(trials, maps):
         raise ValueError('Need two distinct heatmaps in the reference epoch.')
     model = KMeans(n_clusters=2, random_state=42, n_init=30).fit(fit)
     centers = model.cluster_centers_
-    centers = centers[np.argsort(-centers.sum(axis=1), kind='stable')]
+    # Class 1 has the smaller total activation, class 2 the larger.
+    centers = centers[np.argsort(centers.sum(axis=1), kind='stable')]
     distances = cdist(vectors, centers, metric='euclidean')
     d1, d2 = distances.T
     frames['cluster'] = distances.argmin(axis=1) + 1
