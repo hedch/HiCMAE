@@ -12,7 +12,9 @@ import pandas as pd
 from PIL import Image
 from scipy.ndimage import map_coordinates
 from scipy.stats import ttest_rel
-import ot  # python -m pip install "POT>=0.9.5"
+import warnings
+from scipy.optimize import linprog
+from scipy.sparse import coo_matrix
 from scipy.spatial.distance import cdist
 
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
@@ -82,17 +84,77 @@ COST = cdist(GRID, GRID, metric='sqeuclidean')
 
 def w2_squared(x, center):
     """Exact discrete W2 squared, with repeated maps solved only once."""
-    return np.array([ot.emd2(p, center, COST) for p in x]).clip(min=0)
+    costs = np.empty(len(x))
+    for i, p in enumerate(x):
+        costs[i] = transport_cost(p, center)
+        if (i + 1) % 5000 == 0:
+            print(f'  Transport to current center: {i+1}/{len(x)}', flush=True)
+    return costs
+
+
+def transport_graph():
+    # Route (row, col) -> (row, target_col) -> (target_row, target_col).
+    # Squared ground costs add exactly. This uses 2000 arcs instead of 10000.
+    origin, target, cost = [], [], []
+    for i in range(100):
+        r, c = divmod(i, 10)
+        for k in range(10):
+            origin.extend([i, 100 + i])
+            target.extend([100 + 10*r + k, 200 + 10*k + c])
+            cost.extend([(k-c)**2, (k-r)**2])
+    n = len(cost)
+    graph = coo_matrix((np.r_[np.ones(n), -np.ones(n)],
+                        (origin + target, np.tile(np.arange(n), 2))), shape=(300, n))
+    return graph.tocsc(), np.asarray(cost, dtype=float)
+
+
+FLOW, ARC_COST = transport_graph()
+
+
+def transport_cost(p, q):
+    if np.array_equal(p, q):
+        return 0.
+    if np.count_nonzero(p) == 1:
+        return float(COST[p.argmax()] @ q)
+    if np.count_nonzero(q) == 1:
+        return float(p @ COST[:, q.argmax()])
+    # Scale unit masses up so small probabilities survive solver tolerances.
+    rhs = np.concatenate((p, np.zeros(100), -q)) * 1e5
+    result = linprog(ARC_COST, A_eq=FLOW, b_eq=rhs, method='highs-ds')
+    if not result.success:
+        raise RuntimeError(f'Wasserstein transport failed: {result.message}')
+    return max(0., result.fun / 1e5)
 
 
 def barycenter(x, counts):
     """Approximate W2 barycenter on the patch grid using debiased Sinkhorn."""
     if len(x) == 1:
         return x[0].copy()
-    # POT uses unit-square coordinates. Set regularization to one patch squared.
-    bar = ot.bregman.convolutional_barycenter2d_debiased(
-        x.reshape(-1, 10, 10), reg=1/81, weights=counts/counts.sum(),
-        numItermax=500, stopThr=1e-4, stabThr=1e-100).ravel()
+    # Separable Gibbs kernel, regularization of one squared patch.
+    images = x.reshape(-1, 10, 10)
+    weights = counts / counts.sum()
+    axis = np.arange(10, dtype=float)
+    kernel = np.exp(-(axis[:, None] - axis[None, :])**2)
+
+    def smooth(a):
+        return kernel @ a @ kernel.T
+
+    bar = np.full((10, 10), .01)
+    correction = np.ones_like(bar)
+    projected = smooth(np.ones_like(images))
+    for step in range(500):
+        scaling = bar / projected
+        projected = smooth(images / smooth(scaling))
+        logs = np.log(projected + 1e-100)
+        bar = correction * np.exp(np.einsum('n,nij->ij', weights, logs))
+        for _ in range(10):
+            correction = np.sqrt(correction * bar / smooth(correction))
+        if step >= 29 and step % 10 == 9:
+            if np.std(scaling * projected, axis=0).sum() < 1e-4:
+                break
+    else:
+        warnings.warn('Barycenter reached 500 iterations before convergence.')
+    bar = bar.ravel()
     if not np.isfinite(bar).all() or bar.sum() <= 0:
         raise ValueError('Invalid Wasserstein barycenter')
     return np.ascontiguousarray(bar / bar.sum())
