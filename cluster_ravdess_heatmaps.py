@@ -1,4 +1,4 @@
-"""Fit centers on the latest requested epoch and score all requested RAVDESS heatmaps."""
+"""Fit spherical K-means centers on the latest requested epoch and score all requested RAVDESS heatmaps."""
 import argparse
 import csv
 import json
@@ -12,7 +12,7 @@ import pandas as pd
 from PIL import Image
 from scipy.ndimage import map_coordinates
 from scipy.stats import ttest_rel
-from sklearn.cluster import KMeans
+from sklearn.cluster import kmeans_plusplus
 
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 
@@ -74,34 +74,50 @@ def read_trials(root, epoch, config):
     return trials, np.stack(vectors)
 
 
+def spherical_kmeans(x, n_init=30, max_iter=300):
+    """Fit two unit centers to unit rows by maximizing total cosine similarity."""
+    if len(x) < 2 or np.allclose(x, x[0], rtol=0, atol=1e-12):
+        raise ValueError('Need two distinct nonzero heatmap directions in the reference epoch.')
+    rng = np.random.RandomState(42)
+    best_score, best = -np.inf, None
+    for _ in range(n_init):
+        centers, _ = kmeans_plusplus(x, n_clusters=2, random_state=rng)
+        previous = None
+        for _ in range(max_iter):
+            scores = x @ centers.T
+            labels = scores.argmax(axis=1)
+            if np.array_equal(labels, previous):
+                objective = scores.max(axis=1).sum()
+                if objective > best_score:
+                    best_score, best = objective, centers.copy()
+                break
+            if labels.min() == labels.max():
+                break  # Restart if one cluster is empty.
+            previous = labels
+            centers = np.stack([x[labels == i].sum(axis=0) for i in range(2)])
+            centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+    if best is None:
+        raise ValueError('Spherical K-means failed to converge to two nonempty clusters.')
+    # Preserve descending center-sum order, now on unit-length centers.
+    return best[np.argsort(-best.sum(axis=1), kind='stable')]
+
+
 def cluster_and_score(trials, maps):
     vectors = maps.reshape(-1, 100)
     frames = trials.loc[trials.index.repeat(8)].reset_index(drop=True)
     frames['tubelet'] = np.tile(np.arange(1, 9), len(trials))
     frames['relu_sum'] = vectors.sum(axis=1)
-    # Use original nonnegative magnitudes for Euclidean k-means.
     norms = np.linalg.norm(vectors, axis=1)
     valid = norms > 0
+    # Zero maps have no direction. Keep their rows with undefined scores.
+    unit = vectors[valid] / norms[valid, None]
     reference = frames.epoch.eq(frames.epoch.max()).to_numpy()
-    fit_vectors = vectors[reference]
-    nonzero = fit_vectors[valid[reference]]
-    if len(nonzero) < 2 or np.all(nonzero == nonzero[0]):
-        raise ValueError('Need two distinct nonzero maps for clustering.')
-    model = KMeans(n_clusters=2, random_state=42, n_init=30).fit(fit_vectors)
-    # Average assigned maps directly to avoid roundoff from k-means centering.
-    centers = np.stack([fit_vectors[model.labels_ == i].mean(axis=0) for i in range(2)])
-    order = np.argsort(-centers.sum(axis=1), kind='stable')
-    centers = centers[order]
-    labels = np.empty(len(frames), dtype=int)
-    labels[reference] = model.labels_
-    if not reference.all():
-        labels[~reference] = model.predict(vectors[~reference])
-    frames['cluster'] = np.argsort(order)[labels] + 1
-    if np.any(centers.sum(axis=1) == 0):
-        raise ValueError('An all-zero cluster center has undefined cosine similarity.')
-    unit_centers = centers / np.linalg.norm(centers, axis=1, keepdims=True)
+    centers = spherical_kmeans(unit[reference[valid]])
     cosine = np.full((len(frames), 2), np.nan)
-    cosine[valid] = np.clip((vectors[valid] / norms[valid, None]) @ unit_centers.T, 0, 1)
+    scores = unit @ centers.T
+    cosine[valid] = np.clip(scores, 0, 1)
+    frames['cluster'] = pd.array([pd.NA] * len(frames), dtype='Int64')
+    frames.loc[valid, 'cluster'] = scores.argmax(axis=1) + 1
     frames['cos1'], frames['cos2'] = cosine.T
     denominator = np.abs(cosine.sum(axis=1))
     frames['norm_diff'] = np.divide(cosine[:, 0] - cosine[:, 1], denominator,
