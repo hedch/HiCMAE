@@ -172,40 +172,25 @@ def fit_wasserstein(x):
         raise ValueError('Reference maps have no measurable spatial separation.')
     second = rng.choice(len(unique), p=weights/weights.sum())
     centers = unique[[first, second]]
-    previous = None
     last_objective = None
-    stable_steps = 0
-    best, loss = None, np.inf
-    for step in range(30):
+    step = 0
+    while True:
+        step += 1
         d = np.column_stack([w2_squared(unique, c) for c in centers])
         labels = d.argmin(axis=1)
         if labels.min() == labels.max():
             raise ValueError('Wasserstein clustering produced an empty cluster.')
         objective = np.average(d.min(axis=1), weights=counts)
-        print(f'Wasserstein iteration {step+1}: mean squared W2 = {objective:.6g}', flush=True)
-        # Step zero evaluates seed maps, not fitted barycenters.
-        if step and objective < loss:
-            best, loss, best_step = centers.copy(), objective, step + 1
-        if np.array_equal(labels, previous):
-            print('Stopping: cluster assignments unchanged.', flush=True)
-            break
-        if last_objective is not None:
-            improvement = ((last_objective - objective) / last_objective
-                           if last_objective > 0 else (0.0 if objective == 0 else -np.inf))
-            stable_steps = stable_steps + 1 if 0 < improvement < 1e-4 else 0
-            print(f'Relative improvement: {improvement:+.6%} (streak {stable_steps}/2)', flush=True)
-            if stable_steps >= 2:
-                print('Stopping: two consecutive decreases smaller than 0.01%.', flush=True)
-                break
+        print(f'Wasserstein iteration {step}: mean squared W2 = {objective:.10g}', flush=True)
+        if last_objective is not None and last_objective > 0:
+            reduction = (last_objective - objective) / last_objective
+            print(f'Relative reduction: {reduction:+.8%}', flush=True)
+            if 0 < reduction < 1e-4:
+                print('Stopping: mean squared W2 decreased by less than 0.01%.', flush=True)
+                return centers
         last_objective = objective
-        previous = labels
-        if step == 29:
-            print('Iteration limit reached.')
-            break
         centers = np.stack([barycenter(unique[labels == k], counts[labels == k])
                             for k in range(2)])
-    print(f'Using fitted centers from iteration {best_step}, mean squared W2 = {loss:.9g}.')
-    return best
 
 
 def cluster_and_score(trials, maps):
