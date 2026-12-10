@@ -1,4 +1,4 @@
-"""Cluster all eight ReLU video maps for one or two epochs of a six-fold RAVDESS fusion run."""
+"""Fit centers on the latest requested epoch and score all requested RAVDESS heatmaps."""
 import argparse
 import csv
 import json
@@ -82,14 +82,21 @@ def cluster_and_score(trials, maps):
     # Use original nonnegative magnitudes for Euclidean k-means.
     norms = np.linalg.norm(vectors, axis=1)
     valid = norms > 0
-    if valid.sum() < 2 or np.all(vectors[valid] == vectors[valid][0]):
+    reference = frames.epoch.eq(frames.epoch.max()).to_numpy()
+    fit_vectors = vectors[reference]
+    nonzero = fit_vectors[valid[reference]]
+    if len(nonzero) < 2 or np.all(nonzero == nonzero[0]):
         raise ValueError('Need two distinct nonzero maps for clustering.')
-    model = KMeans(n_clusters=2, random_state=42, n_init=30).fit(vectors)
+    model = KMeans(n_clusters=2, random_state=42, n_init=30).fit(fit_vectors)
     # Average assigned maps directly to avoid roundoff from k-means centering.
-    centers = np.stack([vectors[model.labels_ == i].mean(axis=0) for i in range(2)])
+    centers = np.stack([fit_vectors[model.labels_ == i].mean(axis=0) for i in range(2)])
     order = np.argsort(-centers.sum(axis=1), kind='stable')
     centers = centers[order]
-    frames['cluster'] = np.argsort(order)[model.labels_] + 1
+    labels = np.empty(len(frames), dtype=int)
+    labels[reference] = model.labels_
+    if not reference.all():
+        labels[~reference] = model.predict(vectors[~reference])
+    frames['cluster'] = np.argsort(order)[labels] + 1
     if np.any(centers.sum(axis=1) == 0):
         raise ValueError('An all-zero cluster center has undefined cosine similarity.')
     unit_centers = centers / np.linalg.norm(centers, axis=1, keepdims=True)
