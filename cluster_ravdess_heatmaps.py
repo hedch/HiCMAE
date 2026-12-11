@@ -288,17 +288,22 @@ def main():
     parser.add_argument('--epoch', nargs='+', type=int, required=True)
     parser.add_argument('--map-key', choices=('signed', 'positive'), default='positive',
                         help='Use signed values or apply ReLU during analysis (default: positive).')
+    parser.add_argument('--heatmap-source', choices=('original', 'spatial-mean'), default='original',
+                        help='Select explanation method within the original training run folder.')
     args = parser.parse_args()
     config = json.loads((args.run_dir / 'experiment.json').read_text(encoding='utf-8'))
     epochs = sorted(args.epoch)
     if len(epochs) > 2 or len(set(epochs)) != len(epochs) or not 1 <= epochs[0] <= epochs[-1] <= config['epochs']:
         parser.error(f"Choose one or two distinct epochs from 1 to {config['epochs']}.")
-    tables, arrays = zip(*(read_trials(args.run_dir, e, config, args.map_key) for e in epochs))
+    source_root = args.run_dir
+    if args.heatmap_source == 'spatial-mean':
+        source_root /= 'retest_spatial_mean'
+    tables, arrays = zip(*(read_trials(source_root, e, config, args.map_key) for e in epochs))
     trials = pd.concat(tables, ignore_index=True)
     centers, frames = cluster_and_score(trials, np.concatenate(arrays, axis=0))
     d = trials.norm_diff
     trials['center_class'] = pd.array(np.select([d > 0, d < 0], [1, 2], default=np.nan), dtype='Int64')
-    base = args.run_dir / 'analysis' / 'all_heatmap_clusters'
+    base = source_root / 'analysis' / 'all_heatmap_clusters'
     base /= 'minmax_spherical_cosine'
     if args.map_key == 'signed':
         frames.rename(columns={'relu_sum': 'signed_sum'}, inplace=True)
