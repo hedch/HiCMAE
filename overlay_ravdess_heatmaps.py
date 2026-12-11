@@ -68,28 +68,33 @@ def export_condition(source, destination, condition, config):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
-    parser.add_argument('--epoch', type=int, required=True)
+    parser.add_argument('--epoch', '--epochs', nargs='+', type=int, required=True)
     parser.add_argument('--map-key', choices=('signed', 'positive'), default='positive',
                         help='Use signed values or apply ReLU during analysis (default: positive).')
+    parser.add_argument('--heatmap-source', choices=('original', 'spatial-mean'), default='original',
+                        help='Select explanation method within the original training run folder.')
     args = parser.parse_args()
     root = args.run_dir
     config = argparse.Namespace(**json.loads((root / 'experiment.json').read_text(encoding='utf-8')))
     config.device = 'cpu'
     config.map_key = args.map_key
-    if not 1 <= args.epoch <= config.epochs:
-        parser.error(f'Epoch must be between 1 and {config.epochs}.')
-    output = root / 'overlays' / 'one_per_tubelet' / f'epoch_{args.epoch:03d}'
-    if args.map_key == 'signed':
-        output /= 'signed'
+    if args.heatmap_source == 'spatial-mean':
+        root /= 'retest_spatial_mean'
     jobs = []
-    for fold in range(1, 7):
-        base = root / f'fold_{fold:02d}'
-        parent = base if args.epoch == config.epochs else base / f'epoch_{args.epoch:03d}'
-        for condition in TEST_CONDITIONS:
-            source = parent / 'explanations' / condition
-            if not (source / 'single_head_retest.csv').is_file():
-                parser.error(f'Missing explanations in {source}. Earlier epochs require --explain-each-epoch.')
-            jobs.append((source, output / base.name / condition, condition))
+    for epoch in sorted(set(args.epoch)):
+        if not 1 <= epoch <= config.epochs:
+            parser.error(f'Epoch must be between 1 and {config.epochs}.')
+        output = root / 'overlays' / 'one_per_tubelet' / f'epoch_{epoch:03d}'
+        if args.map_key == 'signed':
+            output /= 'signed'
+        for fold in range(1, 7):
+            base = root / f'fold_{fold:02d}'
+            parent = base if epoch == config.epochs else base / f'epoch_{epoch:03d}'
+            for condition in TEST_CONDITIONS:
+                source = parent / 'explanations' / condition
+                if not (source / 'single_head_retest.csv').is_file():
+                    parser.error(f'Missing {args.heatmap_source} explanations in {source}.')
+                jobs.append((source, output / base.name / condition, condition))
     for source, destination, condition in jobs:
         export_condition(source, destination, condition, config)
 
