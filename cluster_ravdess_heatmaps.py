@@ -17,13 +17,16 @@ from sklearn.cluster import kmeans_plusplus
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 
 
-def trial_maps(signed):
+def trial_maps(signed, map_key='positive'):
     if signed.shape != (8, 10, 10) or not np.isfinite(signed).all():
         raise ValueError('Expected a finite 8 x 10 x 10 signed array')
-    return np.maximum(signed.astype(np.float64), 0).reshape(8, 100)
+    values = signed.astype(np.float64)
+    if map_key == 'positive':
+        values = np.maximum(values, 0)
+    return values.reshape(8, 100)
 
 
-def read_trials(root, epoch, config):
+def read_trials(root, epoch, config, map_key='positive'):
     records, vectors = [], []
     emotions = config['emotions']
     for fold in range(1, 7):
@@ -43,7 +46,7 @@ def read_trials(root, epoch, config):
                 for row in csv.DictReader(handle):
                     path = folder / row['heatmap']
                     with np.load(path, allow_pickle=False) as archive:
-                        maps = trial_maps(archive['signed'])
+                        maps = trial_maps(archive['signed'], map_key)
                     label = int(row['label'])
                     if label not in range(len(emotions)):
                         raise ValueError(f'Invalid emotion label in {index}')
@@ -283,18 +286,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
     parser.add_argument('--epoch', nargs='+', type=int, required=True)
+    parser.add_argument('--map-key', choices=('signed', 'positive'), default='positive',
+                        help='Use signed values or apply ReLU during analysis (default: positive).')
     args = parser.parse_args()
     config = json.loads((args.run_dir / 'experiment.json').read_text(encoding='utf-8'))
     epochs = sorted(args.epoch)
     if len(epochs) > 2 or len(set(epochs)) != len(epochs) or not 1 <= epochs[0] <= epochs[-1] <= config['epochs']:
         parser.error(f"Choose one or two distinct epochs from 1 to {config['epochs']}.")
-    tables, arrays = zip(*(read_trials(args.run_dir, e, config) for e in epochs))
+    tables, arrays = zip(*(read_trials(args.run_dir, e, config, args.map_key) for e in epochs))
     trials = pd.concat(tables, ignore_index=True)
     centers, frames = cluster_and_score(trials, np.concatenate(arrays, axis=0))
     d = trials.norm_diff
     trials['center_class'] = pd.array(np.select([d > 0, d < 0], [1, 2], default=np.nan), dtype='Int64')
     base = args.run_dir / 'analysis' / 'all_heatmap_clusters'
     base /= 'minmax_spherical_cosine'
+    if args.map_key == 'signed':
+        frames.rename(columns={'relu_sum': 'signed_sum'}, inplace=True)
+        base /= 'signed'
     joint = len(epochs) == 2
     base /= (f'joint_{epochs[0]:03d}_{epochs[1]:03d}' if joint else f'epoch_{epochs[0]:03d}')
     base.mkdir(parents=True, exist_ok=True)
