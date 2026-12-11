@@ -92,6 +92,8 @@ def cluster_and_score(trials, maps):
     if len(fit) < 2 or np.all(fit == fit[0]):
         raise ValueError('Need two distinct heatmaps in the reference epoch.')
     model = KMeans(n_clusters=2, random_state=42, n_init=30).fit(fit)
+    if np.unique(model.labels_).size != 2:
+        raise ValueError('K-means returned an empty cluster. Inspect the reference heatmap ranges.')
     # Recompute means on original maps to preserve exact zeros in constant clusters.
     centers = np.stack([fit[model.labels_ == k].mean(axis=0) for k in range(2)])
     # Class 1 has the smaller total activation, class 2 the larger.
@@ -129,12 +131,27 @@ def save_centers(centers, out):
         strength = np.clip(strength, 0, 1)
         rgb = np.stack([2 * strength, 1 - np.abs(2 * strength - 1),
                         2 * (1 - strength)], axis=-1).clip(0, 1)
-        Image.fromarray(np.rint(rgb * 255).astype(np.uint8)).save(out / filename)
+        pixels = np.rint(rgb * 255).astype(np.uint8)
+        Image.fromarray(pixels).save(out / filename)
+        return bool(np.any(pixels != pixels[0, 0]))
 
     shared_max = centers.max()
+    diagnostics = []
     for i, center in enumerate(centers, 1):
-        save_image(center / shared_max if shared_max > 0 else center, f'center_{i}.png')
-        save_image(normalized[i-1], f'center_{i}_normalized.png')
+        raw_visible = save_image(center / shared_max if shared_max > 0 else center,
+                                 f'center_{i}.png')
+        normalized_visible = save_image(normalized[i-1], f'center_{i}_normalized.png')
+        if center.max() == center.min():
+            status = 'Spatially constant center; min-max cosine is undefined.'
+        elif not raw_visible:
+            status = f'Shared scale renders one color; see center_{i}_normalized.png.'
+        else:
+            status = f'Spatial variation present; see center_{i}_normalized.png for full contrast.'
+        print(f'Center {i}: min={center.min():.8g}, max={center.max():.8g}. {status}')
+        diagnostics.append(dict(center=i, minimum=center.min(), maximum=center.max(),
+                                raw_png_varies=raw_visible, normalized_png_varies=normalized_visible,
+                                status=status))
+    pd.DataFrame(diagnostics).to_csv(out / 'center_diagnostics.csv', index=False)
 
 
 def summarize(trials, emotions, out):
