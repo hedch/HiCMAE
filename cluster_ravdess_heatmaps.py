@@ -75,11 +75,26 @@ def read_trials(root, epoch, config):
     return trials, np.stack(vectors)
 
 
-def cluster_and_score(trials, maps):
-    vectors = maps.reshape(-1, 100)
+def crop_weights(ratio):
+    """Fraction of each patch inside the centered square, in patch units."""
+    if not 0 < ratio <= 1:
+        raise ValueError('center ratio must be greater than 0 and at most 1')
+    lo, hi = 5 - 5 * ratio, 5 + 5 * ratio
+    start = np.arange(10)
+    overlap = np.maximum(0., np.minimum(start + 1, hi) - np.maximum(start, lo))
+    return np.outer(overlap, overlap).ravel()
+
+
+def cluster_and_score(trials, maps, center_ratio=1.0):
+    weights = crop_weights(center_ratio)
+    active = weights > 0
+    raw = maps.reshape(-1, 100)[:, active]
+    scale = np.sqrt(weights[active])
+    # Squared Euclidean distance weights each patch by its area inside the crop.
+    vectors = raw * scale
     frames = trials.loc[trials.index.repeat(8)].reset_index(drop=True)
     frames['tubelet'] = np.tile(np.arange(1, 9), len(trials))
-    frames['relu_sum'] = vectors.sum(axis=1)
+    frames['relu_sum'] = (raw * weights[active]).sum(axis=1)
     # Fit raw ReLU maps only on the latest epoch. Zero maps have valid distances.
     reference = frames.epoch.eq(frames.epoch.max()).to_numpy()
     fit = vectors[reference]
@@ -88,7 +103,7 @@ def cluster_and_score(trials, maps):
     model = KMeans(n_clusters=2, random_state=42, n_init=30).fit(fit)
     centers = model.cluster_centers_
     # Class 1 has the smaller total activation, class 2 the larger.
-    centers = centers[np.argsort(centers.sum(axis=1), kind='stable')]
+    centers = centers[np.argsort((centers * scale).sum(axis=1), kind='stable')]
     distances = cdist(vectors, centers, metric='euclidean')
     d1, d2 = distances.T
     frames['cluster'] = distances.argmin(axis=1) + 1
@@ -101,10 +116,12 @@ def cluster_and_score(trials, maps):
     for column in ('dist1', 'dist2', 'norm_diff'):
         trials[column] = grouped[column].mean().to_numpy()
     trials['valid_tubelets'] = grouped.norm_diff.count().to_numpy()
-    return centers.reshape(2, 10, 10), frames
+    full = np.zeros((2, 100))
+    full[:, active] = centers / scale
+    return full.reshape(2, 10, 10), frames
 
 
-def save_centers(centers, out):
+def save_centers(centers, out, center_ratio=1.0):
     np.save(out / 'centers.npy', centers)
     # Same pixel-center convention and cubic interpolation as the overlay script.
     axis = (np.arange(160) - 7.5) / 16
@@ -116,6 +133,9 @@ def save_centers(centers, out):
         strength = np.clip(strength, 0, 1)
         rgb = np.stack([2 * strength, 1 - np.abs(2 * strength - 1),
                         2 * (1 - strength)], axis=-1).clip(0, 1)
+        if center_ratio < 1:
+            inside = np.abs(np.arange(160) + .5 - 80) <= 80 * center_ratio
+            rgb[~np.outer(inside, inside)] = .5
         Image.fromarray(np.rint(rgb * 255).astype(np.uint8)).save(out / f'center_{number}.png')
 
 
@@ -230,21 +250,29 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
     parser.add_argument('--epoch', nargs='+', type=int, required=True)
+    parser.add_argument('--center-ratio', type=float, default=1.0,
+                        help='Centered fraction of image width and height (0 < ratio <= 1).')
     args = parser.parse_args()
+    if not 0 < args.center_ratio <= 1:
+        parser.error('--center-ratio must be greater than 0 and at most 1.')
     config = json.loads((args.run_dir / 'experiment.json').read_text(encoding='utf-8'))
     epochs = sorted(args.epoch)
     if len(epochs) > 2 or len(set(epochs)) != len(epochs) or not 1 <= epochs[0] <= epochs[-1] <= config['epochs']:
         parser.error(f"Choose one or two distinct epochs from 1 to {config['epochs']}.")
     tables, arrays = zip(*(read_trials(args.run_dir, e, config) for e in epochs))
     trials = pd.concat(tables, ignore_index=True)
-    centers, frames = cluster_and_score(trials, np.concatenate(arrays, axis=0))
+    centers, frames = cluster_and_score(trials, np.concatenate(arrays, axis=0), args.center_ratio)
     d = trials.norm_diff
     trials['center_class'] = pd.array(np.select([d > 0, d < 0], [1, 2], default=np.nan), dtype='Int64')
     base = args.run_dir / 'analysis' / 'all_heatmap_clusters'
+    if args.center_ratio < 1:
+        base /= f'center_ratio_{args.center_ratio}'
     joint = len(epochs) == 2
     base /= (f'joint_{epochs[0]:03d}_{epochs[1]:03d}' if joint else f'epoch_{epochs[0]:03d}')
     base.mkdir(parents=True, exist_ok=True)
-    save_centers(centers, base)
+    save_centers(centers, base, args.center_ratio)
+    if args.center_ratio < 1:
+        np.save(base / 'crop_weights.npy', crop_weights(args.center_ratio).reshape(10, 10))
     for epoch in epochs:
         out = base / f'epoch_{epoch:03d}' if joint else base
         out.mkdir(parents=True, exist_ok=True)
