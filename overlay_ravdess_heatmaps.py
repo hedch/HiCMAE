@@ -16,16 +16,20 @@ axis = (np.arange(160, dtype=float) - 7.5) / 16
 GRID = np.asarray(np.meshgrid(axis, axis, indexing='ij'))
 
 
-def overlay_frames(frames, signed):
+def overlay_frames(frames, signed, map_key='positive'):
     if frames.shape != (16, 160, 160, 3) or signed.shape != (8, 10, 10):
         raise ValueError(f'Unexpected frame or heatmap shape: {frames.shape}, {signed.shape}')
     if not np.isfinite(signed).all():
         raise ValueError('Nonfinite heatmap values')
-    positive = np.maximum(signed.astype(float), 0)
-    peak = positive.max()
+    values = signed.astype(float)
+    if map_key == 'positive':
+        values = np.maximum(values, 0)
+    peak = np.abs(values).max()
     if peak > 0:
-        positive /= peak
-    for step, patch in enumerate(positive):
+        values /= peak
+    if map_key == 'signed':
+        values = (values + 1) / 2  # Zero is white on the signed blue-white-red scale.
+    for step, patch in enumerate(values):
         # Cubic spline through patch centers. Bound interpolation overshoot.
         strength = np.clip(map_coordinates(patch, GRID, order=3, mode='nearest'), 0, 1)
         # Blue through white to red.
@@ -56,7 +60,7 @@ def export_condition(source, destination, condition, config):
         frames = np.clip(frames * [.229, .224, .225] + [.485, .456, .406], 0, 1)
         folder = destination / path.stem
         folder.mkdir(parents=True, exist_ok=True)
-        for number, image in enumerate(overlay_frames(frames, signed), start=1):
+        for number, image in enumerate(overlay_frames(frames, signed, config.map_key), start=1):
             Image.fromarray(image).save(folder / f'heatmap_{number:02d}_frame_{2 * number - 1:02d}.png')
     print(f'{destination}: {len(rows)} trials', flush=True)
 
@@ -65,13 +69,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
     parser.add_argument('--epoch', type=int, required=True)
+    parser.add_argument('--map-key', choices=('signed', 'positive'), default='positive',
+                        help='Use signed values or apply ReLU during analysis (default: positive).')
     args = parser.parse_args()
     root = args.run_dir
     config = argparse.Namespace(**json.loads((root / 'experiment.json').read_text(encoding='utf-8')))
     config.device = 'cpu'
+    config.map_key = args.map_key
     if not 1 <= args.epoch <= config.epochs:
         parser.error(f'Epoch must be between 1 and {config.epochs}.')
     output = root / 'overlays' / 'one_per_tubelet' / f'epoch_{args.epoch:03d}'
+    if args.map_key == 'signed':
+        output /= 'signed'
     jobs = []
     for fold in range(1, 7):
         base = root / f'fold_{fold:02d}'
