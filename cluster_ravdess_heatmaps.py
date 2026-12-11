@@ -135,16 +135,15 @@ def save_centers(centers, out):
         Image.fromarray(pixels).save(out / filename)
         return bool(np.any(pixels != pixels[0, 0]))
 
-    shared_max = centers.max()
     diagnostics = []
     for i, center in enumerate(centers, 1):
-        raw_visible = save_image(center / shared_max if shared_max > 0 else center,
+        raw_visible = save_image(center / center.max() if center.max() > 0 else center,
                                  f'center_{i}.png')
         normalized_visible = save_image(normalized[i-1], f'center_{i}_normalized.png')
         if center.max() == center.min():
             status = 'Spatially constant center; min-max cosine is undefined.'
         elif not raw_visible:
-            status = f'Shared scale renders one color; see center_{i}_normalized.png.'
+            status = f'Peak-scaled image renders one color; see center_{i}_normalized.png.'
         else:
             status = f'Spatial variation present; see center_{i}_normalized.png for full contrast.'
         print(f'Center {i}: min={center.min():.8g}, max={center.max():.8g}. {status}')
@@ -211,8 +210,7 @@ def summarize(trials, emotions, out):
            title=f"Epoch {trials.epoch.iloc[0]} · Mean ± SEM across contributing actors")
     ax.legend(ncol=3, loc='upper left', bbox_to_anchor=(1, 1))
     fig.tight_layout()
-    fig.savefig(out / 'normalized_difference.png', dpi=200)
-    plt.close(fig)
+    return fig
 
 
 def summarize_correctness(trials, emotions, out):
@@ -256,8 +254,7 @@ def class_counts(trials, emotions, out):
     fig.legend(*axes[0].get_legend_handles_labels(), loc='upper center', ncol=2,
                bbox_to_anchor=(.5, .96), frameon=False)
     fig.tight_layout(rect=(0, 0, 1, .93))
-    fig.savefig(out / 'correct_trials_by_class.png', dpi=200)
-    plt.close(fig)
+    return fig
 
 
 def main():
@@ -280,16 +277,29 @@ def main():
     base /= (f'joint_{epochs[0]:03d}_{epochs[1]:03d}' if joint else f'epoch_{epochs[0]:03d}')
     base.mkdir(parents=True, exist_ok=True)
     save_centers(centers, base)
+    plots = {'normalized_difference.png': [], 'correct_trials_by_class.png': []}
     for epoch in epochs:
         out = base / f'epoch_{epoch:03d}' if joint else base
         out.mkdir(parents=True, exist_ok=True)
         subset = trials[trials.epoch == epoch].copy()
         frames[frames.epoch == epoch].to_csv(out / 'tubelets.csv', index=False, na_rep='NA')
         print('Epoch', epoch, 'unclassified trials (zero or undefined):', subset.center_class.isna().sum())
-        summarize(subset, config['emotions'], out)
+        similarity = summarize(subset, config['emotions'], out)
+        plots['normalized_difference.png'].append((out, similarity))
         summarize_correctness(subset, config['emotions'], out)
-        class_counts(subset, config['emotions'], out)
-        print('Results:', out)
+        performance = class_counts(subset, config['emotions'], out)
+        plots['correct_trials_by_class.png'].append((out, performance))
+
+    for filename, figures in plots.items():
+        limits = [ax.get_ylim() for _, fig in figures for ax in fig.axes]
+        bottom = min(low for low, high in limits)
+        top = max(high for low, high in limits)
+        for folder, fig in figures:
+            for ax in fig.axes:
+                ax.set_ylim(bottom, top)
+            fig.savefig(folder / filename, dpi=200)
+            plt.close(fig)
+    print('Results:', base)
 
 
 if __name__ == '__main__':
