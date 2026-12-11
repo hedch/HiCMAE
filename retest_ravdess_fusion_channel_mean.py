@@ -62,7 +62,7 @@ def explain_trial(model, video, audio, target):
                                       prediction=logits.argmax(1).item(), loss=loss.item())
 
 
-def retest_fold(folder, output, args):
+def retest_fold(folder, output, args, checkpoint):
     with (folder / 'test.csv').open(newline='', encoding='utf-8-sig') as handle:
         rows = list(csv.DictReader(handle))
     for row in rows:
@@ -70,7 +70,7 @@ def retest_fold(folder, output, args):
             row[field] = int(row[field])
     loaders = actor.data.make_loaders({'test': rows}, args)
     model = fusion.make_model(args)
-    model.load_state_dict(torch.load(folder / 'final.pth', map_location='cpu'), strict=True)
+    model.load_state_dict(torch.load(checkpoint, map_location='cpu'), strict=True)
     model.to(args.device).eval()
     summary = []
     for condition in actor.TEST:
@@ -101,6 +101,8 @@ def main():
     parser.add_argument('--run-dir', type=Path, required=True)
     parser.add_argument('--folds', nargs='+', type=int, choices=range(1, 7), default=list(range(1, 7)))
     parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
+    parser.add_argument('--epochs', '--epoch', nargs='+', type=int,
+                        help='Saved training epochs to retest (default: final epoch).')
     cli = parser.parse_args()
     config = json.loads((cli.run_dir / 'experiment.json').read_text(encoding='utf-8'))
     if config.get('split_method') != 'mixed_actor_trials':
@@ -108,11 +110,27 @@ def main():
     args = argparse.Namespace(**config)
     args.device = cli.device
     out = cli.run_dir / 'retest_spatial_mean'
-    out.mkdir(exist_ok=True)
-    actor.save_json(out / 'experiment.json', dict(config, explanation='spatial_mean_gradient'))
+    epochs = sorted(set(cli.epochs or [args.epochs]))
+    if epochs[0] < 1 or epochs[-1] > args.epochs:
+        parser.error(f'Choose epochs between 1 and {args.epochs}.')
+    jobs = []
     for fold in dict.fromkeys(cli.folds):
         name = f'fold_{fold:02d}'
-        retest_fold(cli.run_dir / name, out / name, args)
+        folder = cli.run_dir / name
+        for epoch in epochs:
+            final = epoch == args.epochs
+            checkpoint = folder / ('final.pth' if final else f'epoch_{epoch:03d}/model.pth')
+            if not checkpoint.is_file():
+                parser.error(f'Missing fold {fold}, epoch {epoch} weights: {checkpoint}. '
+                             'Earlier heatmaps cannot replace a checkpoint. Select a saved epoch '
+                             'or train with --save-checkpoint-epochs.')
+            dest = out / name if final else out / name / f'epoch_{epoch:03d}'
+            jobs.append((folder, dest, checkpoint))
+    out.mkdir(exist_ok=True)
+    actor.save_json(out / 'experiment.json', dict(config, explanation='spatial_mean_gradient'))
+    for folder, dest, checkpoint in jobs:
+        print(f'Retesting {checkpoint}', flush=True)
+        retest_fold(folder, dest, args, checkpoint)
 
 
 if __name__ == '__main__':
