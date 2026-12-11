@@ -75,68 +75,66 @@ def read_trials(root, epoch, config):
     return trials, np.stack(vectors)
 
 
-def crop_weights(ratio):
-    """Fraction of each patch inside the centered square, in patch units."""
-    if not 0 < ratio <= 1:
-        raise ValueError('center ratio must be greater than 0 and at most 1')
-    lo, hi = 5 - 5 * ratio, 5 + 5 * ratio
-    start = np.arange(10)
-    overlap = np.maximum(0., np.minimum(start + 1, hi) - np.maximum(start, lo))
-    return np.outer(overlap, overlap).ravel()
+def minmax_rows(rows):
+    shifted = rows - rows.min(axis=1, keepdims=True)
+    span = shifted.max(axis=1, keepdims=True)
+    return np.divide(shifted, span, out=np.zeros_like(shifted), where=span > 0)
 
 
-def cluster_and_score(trials, maps, center_ratio=1.0):
-    weights = crop_weights(center_ratio)
-    active = weights > 0
-    raw = maps.reshape(-1, 100)[:, active]
-    scale = np.sqrt(weights[active])
-    # Squared Euclidean distance weights each patch by its area inside the crop.
-    vectors = raw * scale
+def cluster_and_score(trials, maps):
+    vectors = maps.reshape(-1, 100)
     frames = trials.loc[trials.index.repeat(8)].reset_index(drop=True)
     frames['tubelet'] = np.tile(np.arange(1, 9), len(trials))
-    frames['relu_sum'] = (raw * weights[active]).sum(axis=1)
+    frames['relu_sum'] = vectors.sum(axis=1)
     # Fit raw ReLU maps only on the latest epoch. Zero maps have valid distances.
     reference = frames.epoch.eq(frames.epoch.max()).to_numpy()
     fit = vectors[reference]
     if len(fit) < 2 or np.all(fit == fit[0]):
         raise ValueError('Need two distinct heatmaps in the reference epoch.')
     model = KMeans(n_clusters=2, random_state=42, n_init=30).fit(fit)
-    centers = model.cluster_centers_
+    # Recompute means on original maps to preserve exact zeros in constant clusters.
+    centers = np.stack([fit[model.labels_ == k].mean(axis=0) for k in range(2)])
     # Class 1 has the smaller total activation, class 2 the larger.
-    centers = centers[np.argsort((centers * scale).sum(axis=1), kind='stable')]
+    centers = centers[np.argsort(centers.sum(axis=1), kind='stable')]
     distances = cdist(vectors, centers, metric='euclidean')
-    d1, d2 = distances.T
     frames['cluster'] = distances.argmin(axis=1) + 1
-    frames['dist1'], frames['dist2'] = d1, d2
-    # Smaller distance means greater similarity. Positive scores favor center 1.
-    frames['norm_diff'] = np.divide(d2 - d1, d1 + d2,
-                                    out=np.full(len(frames), np.nan), where=(d1 + d2) > 0)
-    # Average per-map scores, not distances, to compute the trial score.
+    frames['dist1'], frames['dist2'] = distances.T
+    normalized = minmax_rows(vectors)
+    references = minmax_rows(centers)
+    lengths = (np.linalg.norm(normalized, axis=1)[:, None]
+               * np.linalg.norm(references, axis=1)[None, :])
+    cosines = np.divide(normalized @ references.T, lengths,
+                        out=np.full_like(lengths, np.nan), where=lengths > 0).clip(0, 1)
+    c1, c2 = cosines.T
+    frames['cos1'], frames['cos2'] = c1, c2
+    frames['norm_diff'] = np.divide(c1 - c2, c1 + c2,
+                                    out=np.full(len(frames), np.nan), where=(c1 + c2) > 0)
     grouped = frames.groupby(frames.index // 8)
-    for column in ('dist1', 'dist2', 'norm_diff'):
+    for column in ('dist1', 'dist2', 'cos1', 'cos2', 'norm_diff'):
         trials[column] = grouped[column].mean().to_numpy()
     trials['valid_tubelets'] = grouped.norm_diff.count().to_numpy()
-    full = np.zeros((2, 100))
-    full[:, active] = centers / scale
-    return full.reshape(2, 10, 10), frames
+    return centers.reshape(2, 10, 10), frames
 
 
-def save_centers(centers, out, center_ratio=1.0):
+def save_centers(centers, out):
     np.save(out / 'centers.npy', centers)
     # Same pixel-center convention and cubic interpolation as the overlay script.
     axis = (np.arange(160) - 7.5) / 16
     grid = np.asarray(np.meshgrid(axis, axis, indexing='ij'))
-    for number, center in enumerate(centers, 1):
-        # Independent display scaling preserves detail even for a weaker cluster.
-        scaled = center / center.max() if center.max() > 0 else np.zeros_like(center)
+    normalized = minmax_rows(centers.reshape(2, 100)).reshape(2, 10, 10)
+    np.save(out / 'centers_normalized.npy', normalized)
+
+    def save_image(scaled, filename):
         strength = map_coordinates(scaled, grid, order=3, mode='nearest')
         strength = np.clip(strength, 0, 1)
         rgb = np.stack([2 * strength, 1 - np.abs(2 * strength - 1),
                         2 * (1 - strength)], axis=-1).clip(0, 1)
-        if center_ratio < 1:
-            inside = np.abs(np.arange(160) + .5 - 80) <= 80 * center_ratio
-            rgb[~np.outer(inside, inside)] = .5
-        Image.fromarray(np.rint(rgb * 255).astype(np.uint8)).save(out / f'center_{number}.png')
+        Image.fromarray(np.rint(rgb * 255).astype(np.uint8)).save(out / filename)
+
+    shared_max = centers.max()
+    for i, center in enumerate(centers, 1):
+        save_image(center / shared_max if shared_max > 0 else center, f'center_{i}.png')
+        save_image(normalized[i-1], f'center_{i}_normalized.png')
 
 
 def summarize(trials, emotions, out):
@@ -147,13 +145,11 @@ def summarize(trials, emotions, out):
     stats = (actors.groupby(['emotion', 'condition']).actor_mean
              .agg(mean='mean', sd='std', sem='sem', n_actors='count').reset_index())
     stats.to_csv(out / 'summary.csv', index=False, na_rep='NA')
-    if stats.n_actors.min() < 24:
-        raise ValueError('Some actors have no defined score in a cell. See actor_means.csv.')
     fig, ax = plt.subplots(figsize=(14, 7))
     x = np.arange(len(emotions))
     for offset, condition, color in zip([-1, 0, 1], CONDITIONS.values(), ['#009E73', '#D55E00', '#0072B2']):
         table = stats[stats.condition == condition].set_index('emotion').loc[emotions]
-        ax.bar(x + offset * .25, table['mean'], width=.25, yerr=table["sem"],
+        ax.bar(x + offset * .25, table['mean'], width=.25, yerr=table["sem"].fillna(0),
                capsize=4, label=condition, color=color)
     tests = []
     low = min(0, (stats['mean'] - stats['sem']).min())
@@ -165,10 +161,11 @@ def summarize(trials, emotions, out):
         rows = []
         for a, b in [(0, 1), (1, 2), (0, 2)]:
             left, right = conditions[a], conditions[b]
-            delta = wide[left] - wide[right]
-            t, p = ttest_rel(wide[left], wide[right]) if delta.nunique() > 1 else (np.nan, np.nan)
+            paired = wide[[left, right]].dropna()
+            delta = paired[left] - paired[right]
+            t, p = ttest_rel(paired[left], paired[right]) if delta.nunique() > 1 else (np.nan, np.nan)
             rows.append(dict(epoch=trials.epoch.iloc[0], emotion=emotion, first=left, second=right,
-                             mean_difference=delta.mean(), n=len(delta), df=len(delta)-1, t=t, p_raw=p))
+                             mean_difference=delta.mean(), n=len(delta), df=max(0, len(delta)-1), t=t, p_raw=p))
         # Holm correction over the three planned contrasts per emotion.
         bound = 0.
         for rank, row in enumerate(sorted(rows, key=lambda r: np.nan_to_num(r['p_raw'], nan=1.))):
@@ -193,8 +190,8 @@ def summarize(trials, emotions, out):
     ax.axhline(0, color='#394655', linewidth=.9)
     ax.set_xticks(x)
     ax.set_xticklabels([e.capitalize() for e in emotions])
-    ax.set(xlabel='Emotion\nPaired tests, Holm adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized Euclidean distance difference (d₂ − d₁) / (d₁ + d₂)',
-           title=f"Epoch {trials.epoch.iloc[0]} · Mean ± SEM across 24 actors")
+    ax.set(xlabel='Emotion\nPaired tests, Holm adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized cosine difference (cos₁ − cos₂) / (cos₁ + cos₂)',
+           title=f"Epoch {trials.epoch.iloc[0]} · Mean ± SEM across contributing actors")
     ax.legend(ncol=3, loc='upper left', bbox_to_anchor=(1, 1))
     fig.tight_layout()
     fig.savefig(out / 'normalized_difference.png', dpi=200)
@@ -250,29 +247,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
     parser.add_argument('--epoch', nargs='+', type=int, required=True)
-    parser.add_argument('--center-ratio', type=float, default=1.0,
-                        help='Centered fraction of image width and height (0 < ratio <= 1).')
     args = parser.parse_args()
-    if not 0 < args.center_ratio <= 1:
-        parser.error('--center-ratio must be greater than 0 and at most 1.')
     config = json.loads((args.run_dir / 'experiment.json').read_text(encoding='utf-8'))
     epochs = sorted(args.epoch)
     if len(epochs) > 2 or len(set(epochs)) != len(epochs) or not 1 <= epochs[0] <= epochs[-1] <= config['epochs']:
         parser.error(f"Choose one or two distinct epochs from 1 to {config['epochs']}.")
     tables, arrays = zip(*(read_trials(args.run_dir, e, config) for e in epochs))
     trials = pd.concat(tables, ignore_index=True)
-    centers, frames = cluster_and_score(trials, np.concatenate(arrays, axis=0), args.center_ratio)
+    centers, frames = cluster_and_score(trials, np.concatenate(arrays, axis=0))
     d = trials.norm_diff
     trials['center_class'] = pd.array(np.select([d > 0, d < 0], [1, 2], default=np.nan), dtype='Int64')
     base = args.run_dir / 'analysis' / 'all_heatmap_clusters'
-    if args.center_ratio < 1:
-        base /= f'center_ratio_{args.center_ratio}'
+    base /= 'minmax_cosine'
     joint = len(epochs) == 2
     base /= (f'joint_{epochs[0]:03d}_{epochs[1]:03d}' if joint else f'epoch_{epochs[0]:03d}')
     base.mkdir(parents=True, exist_ok=True)
-    save_centers(centers, base, args.center_ratio)
-    if args.center_ratio < 1:
-        np.save(base / 'crop_weights.npy', crop_weights(args.center_ratio).reshape(10, 10))
+    save_centers(centers, base)
     for epoch in epochs:
         out = base / f'epoch_{epoch:03d}' if joint else base
         out.mkdir(parents=True, exist_ok=True)
