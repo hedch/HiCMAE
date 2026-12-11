@@ -57,7 +57,7 @@ def explain(model, loaders, rows, folder, device):
             if not np.isfinite(signed).all():
                 raise ValueError(f'Nonfinite relevance for {row["video"]}')
             name = f'{i:04d}_{Path(row["video"]).stem}.npz'
-            np.savez_compressed(dest / name, signed=signed, positive=np.maximum(signed, 0))
+            np.savez_compressed(dest / name, signed=signed)
             pred = int(logits.argmax(1).item())
             records.append(dict(row, condition=condition, original_prediction=original.argmax(1).item(),
                                 prediction=pred, correct=int(pred == label), loss=loss.item(), heatmap=name))
