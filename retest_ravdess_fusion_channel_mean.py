@@ -1,4 +1,4 @@
-"""Retest mixed-actor fusion checkpoints with a channel-mean video loss gradient."""
+"""Retest mixed-actor fusion checkpoints with spatially averaged video loss gradients per tubelet and channel."""
 import argparse
 import csv
 import json
@@ -11,6 +11,18 @@ import torch.nn.functional as F
 import run_ravdess_fusion as fusion
 import run_ravdess_actor_mlp as actor
 from video_loss_explanations import VideoAttentionCapture, query_relevance
+
+
+def spatial_relevance(q, k, v, gradient, grid):
+    """Pool the signed pre-projection gradient over rows and columns within each tubelet."""
+    batch, heads, tokens, head_width = v.shape
+    channels = heads * head_width
+    spatial_gradient = gradient.float().reshape(batch, *grid, channels)
+    weights = spatial_gradient.mean(dim=(2, 3), keepdim=True)
+    # Every query in a tubelet uses its tubelet's channel weights. Restore the
+    # native QKV head/channel layout for the original query-key weighting.
+    per_query = weights.expand_as(spatial_gradient).reshape(batch, tokens, heads, head_width)
+    return weights, query_relevance(q, k, v, per_query.transpose(1, 2))
 
 
 def explain_trial(model, video, audio, target):
@@ -37,16 +49,11 @@ def explain_trial(model, video, audio, target):
         hook.remove()
         attention.num_heads, attention.scale = heads, scale
 
-    # g[b,i] is the signed mean over ALL channels of pre-projection token i.
-    g = gradient.float().mean(dim=-1)
-    # Each query has one gradient shared across all heads and value channels.
-    # The original relevance routine supplies the query-key weights and sums
-    # over queries and heads. Its channel dot product now has width one.
-    signed = query_relevance(q, k, v.float().sum(dim=-1, keepdim=True), g[:, None, :, None])
     embed = model.encoder.patch_embed
     grid = (video.shape[2] // embed.tubelet_size, video.shape[3] // embed.patch_size[0],
             video.shape[4] // embed.patch_size[1])
-    gradient_map = g.reshape(grid).detach().cpu().numpy()
+    channel_weights, signed = spatial_relevance(q, k, v, gradient, grid)
+    gradient_map = channel_weights[0].detach().cpu().numpy()
     heatmap = signed.reshape(grid).detach().cpu().numpy()
     if not np.isfinite(gradient_map).all() or not np.isfinite(heatmap).all():
         raise ValueError('Nonfinite gradient or relevance')
@@ -100,9 +107,9 @@ def main():
         parser.error('Expected a mixed-actor fusion run.')
     args = argparse.Namespace(**config)
     args.device = cli.device
-    out = cli.run_dir / 'retest_channel_mean'
+    out = cli.run_dir / 'retest_spatial_mean'
     out.mkdir(exist_ok=True)
-    actor.save_json(out / 'experiment.json', dict(config, explanation='channel_mean_gradient'))
+    actor.save_json(out / 'experiment.json', dict(config, explanation='spatial_mean_gradient'))
     for fold in dict.fromkeys(cli.folds):
         name = f'fold_{fold:02d}'
         retest_fold(cli.run_dir / name, out / name, args)
