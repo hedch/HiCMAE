@@ -15,7 +15,9 @@ CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 
 def load_map(folder, name, key):
     with np.load(folder / name, allow_pickle=False) as data:
-        matrix = data[key].astype(np.float64)
+        matrix = data['signed'].astype(np.float64)
+        if key == 'positive':
+            matrix = np.maximum(matrix, 0)
     if matrix.ndim != 3 or not np.isfinite(matrix).all():
         raise ValueError(f'Invalid heatmap in {folder / name}')
     return matrix
