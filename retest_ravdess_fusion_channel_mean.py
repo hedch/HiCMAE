@@ -77,8 +77,7 @@ def retest_fold(folder, output, args):
             g, signed, scores = explain_trial(model, video[None].to(args.device),
                                                audio[None].to(args.device), target)
             name = f'{i:04d}_{Path(row["video"]).stem}.npz'
-            np.savez_compressed(dest / name, mean_gradient=g, signed=signed,
-                                positive=np.maximum(signed, 0))
+            np.savez_compressed(dest / name, mean_gradient=g, signed=signed)
             records.append(dict(row, **scores, condition=condition, heatmap=name,
                                 correct=int(scores['prediction'] == label),
                                 original_correct=int(scores['original_prediction'] == label)))
