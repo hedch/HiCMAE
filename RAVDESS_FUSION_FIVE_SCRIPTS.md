@@ -66,9 +66,9 @@ python cluster_ravdess_heatmaps.py --run-dir "$run" --epoch 1 30 --heatmap-sourc
 python cluster_ravdess_heatmaps.py --run-dir "$run" --epoch 1 30 --heatmap-source spatial-mean --map-key positive
 ```
 
-Supply one epoch or two distinct epochs. With `1 30`, spherical K-means fits two centers on the individually normalized epoch-30 maps and scores both epochs against them. Each trial score averages the valid tubelet scores `(cos1 - cos2) / (cos1 + cos2)`. Positive scores favor center 1. Each source fits its own centers.
+Supply one epoch or two distinct epochs. With `1 30`, Euclidean K-means fits two centers on the unnormalized epoch-30 maps. The default `--map-key positive` applies ReLU before fitting. Use `--map-key signed` for the original signed values. For cosine scoring, the script independently min–max normalizes each map and each fitted center to [0, 1] and scores both epochs. The `cluster` column records Euclidean assignments, while `center_class` uses the sign of the trial cosine score. Each trial score averages the valid tubelet scores `(cos1 - cos2) / (cos1 + cos2)`. Positive scores favor center 1. Each source fits its own centers.
 
-Look under `analysis/all_heatmap_clusters/minmax_spherical_cosine/` for the original analysis and under `retest_spatial_mean/analysis/all_heatmap_clusters/minmax_spherical_cosine/` for the new analysis. The joint epoch folder contains center images and per-epoch trial CSVs, paired tests, similarity plots, and correct-trial-count plots. Corresponding figures share y-axis limits across the two epochs. To include negative attribution before min–max normalization, use `--map-key signed`.
+Look under `analysis/all_heatmap_clusters/minmax_cosine/` for the original analysis and under `retest_spatial_mean/analysis/all_heatmap_clusters/minmax_cosine/` for the new analysis. The joint epoch folder contains center images and per-epoch trial CSVs, paired tests, similarity plots, and correct-trial-count plots. Corresponding figures share y-axis limits across the two epochs. To include negative attribution before min–max normalization, use `--map-key signed`.
 
 ## 5. Retest selected checkpoints using spatially averaged gradients
 
