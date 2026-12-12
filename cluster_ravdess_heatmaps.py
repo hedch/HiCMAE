@@ -88,7 +88,7 @@ def cluster_and_score(trials, maps):
     vectors = maps.reshape(-1, 100)
     frames = trials.loc[trials.index.repeat(8)].reset_index(drop=True)
     frames['tubelet'] = np.tile(np.arange(1, 9), len(trials))
-    frames['relu_sum'] = vectors.sum(axis=1)
+    frames['relu_sum'] = np.maximum(vectors, 0).sum(axis=1)
     # Fit unnormalized maps after the selected signed or positive preprocessing only on the latest epoch. Zero maps have valid distances.
     reference = frames.epoch.eq(frames.epoch.max()).to_numpy()
     fit = vectors[reference]
@@ -115,9 +115,21 @@ def cluster_and_score(trials, maps):
     frames['norm_diff'] = np.divide(c1 - c2, c1 + c2,
                                     out=np.full(len(frames), np.nan), where=(c1 + c2) > 0)
     grouped = frames.groupby(frames.index // 8)
-    for column in ('dist1', 'dist2', 'cos1', 'cos2', 'norm_diff'):
+    for column in ('dist1', 'dist2'):
         trials[column] = grouped[column].mean().to_numpy()
-    trials['valid_tubelets'] = grouped.norm_diff.count().to_numpy()
+
+    # Weight the per-tubelet cosine contrasts by positive mass before min-max scaling.
+    mass = frames.relu_sum.to_numpy().reshape(-1, 8)
+    valid = np.isfinite(frames.norm_diff.to_numpy().reshape(-1, 8)) & (mass > 0)
+    usable = np.where(valid, mass, 0.)
+    totals = usable.sum(axis=1, keepdims=True)
+    weights = np.divide(usable, totals, out=np.zeros_like(usable), where=totals > 0)
+    frames['trial_weight'] = weights.ravel()
+    trials['valid_tubelets'] = valid.sum(axis=1)
+    for column in ('cos1', 'cos2', 'norm_diff'):
+        values = frames[column].to_numpy().reshape(-1, 8)
+        scores = (weights * np.where(valid, values, 0.)).sum(axis=1)
+        trials[column] = np.where(totals[:, 0] > 0, scores, np.nan)
     return centers.reshape(2, 10, 10), frames
 
 
@@ -282,9 +294,9 @@ def main():
     d = trials.norm_diff
     trials['center_class'] = pd.array(np.select([d > 0, d < 0], [1, 2], default=np.nan), dtype='Int64')
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= 'minmax_cosine'
+    base /= 'minmax_cosine_weighted'
     if args.map_key == 'signed':
-        frames.rename(columns={'relu_sum': 'signed_sum'}, inplace=True)
+        frames['signed_sum'] = np.concatenate(arrays, axis=0).reshape(-1, 100).sum(axis=1)
         base /= 'signed'
     joint = len(epochs) == 2
     base /= (f'joint_{epochs[0]:03d}_{epochs[1]:03d}' if joint else f'epoch_{epochs[0]:03d}')
