@@ -1,4 +1,4 @@
-"""Fit Euclidean K-means on unnormalized maps, then score min-max normalized maps by cosine similarity."""
+"""Fit Euclidean K-means on unnormalized maps, then score maps directly by cosine similarity."""
 import argparse
 import csv
 import json
@@ -78,12 +78,6 @@ def read_trials(root, epoch, config, map_key='positive'):
     return trials, np.stack(vectors)
 
 
-def minmax_rows(rows):
-    shifted = rows - rows.min(axis=1, keepdims=True)
-    span = shifted.max(axis=1, keepdims=True)
-    return np.divide(shifted, span, out=np.zeros_like(shifted), where=span > 0)
-
-
 def cluster_and_score(trials, maps):
     vectors = maps.reshape(-1, 100)
     frames = trials.loc[trials.index.repeat(8)].reset_index(drop=True)
@@ -104,21 +98,20 @@ def cluster_and_score(trials, maps):
     distances = cdist(vectors, centers, metric='euclidean')
     frames['cluster'] = distances.argmin(axis=1) + 1
     frames['dist1'], frames['dist2'] = distances.T
-    normalized = minmax_rows(vectors)
-    references = minmax_rows(centers)
-    lengths = (np.linalg.norm(normalized, axis=1)[:, None]
-               * np.linalg.norm(references, axis=1)[None, :])
-    cosines = np.divide(normalized @ references.T, lengths,
-                        out=np.full_like(lengths, np.nan), where=lengths > 0).clip(0, 1)
+    lengths = (np.linalg.norm(vectors, axis=1)[:, None]
+               * np.linalg.norm(centers, axis=1)[None, :])
+    cosines = np.divide(vectors @ centers.T, lengths,
+                        out=np.full_like(lengths, np.nan), where=lengths > 0).clip(-1, 1)
     c1, c2 = cosines.T
+    denominator = np.abs(c1) + np.abs(c2)
     frames['cos1'], frames['cos2'] = c1, c2
-    frames['norm_diff'] = np.divide(c1 - c2, c1 + c2,
-                                    out=np.full(len(frames), np.nan), where=(c1 + c2) > 0)
+    frames['norm_diff'] = np.divide(c1 - c2, denominator,
+                                    out=np.full(len(frames), np.nan), where=denominator > 0)
     grouped = frames.groupby(frames.index // 8)
     for column in ('dist1', 'dist2'):
         trials[column] = grouped[column].mean().to_numpy()
 
-    # Weight the per-tubelet cosine contrasts by positive mass before min-max scaling.
+    # Weight the per-tubelet cosine contrasts by positive mass.
     mass = frames.relu_sum.to_numpy().reshape(-1, 8)
     valid = np.isfinite(frames.norm_diff.to_numpy().reshape(-1, 8)) & (mass > 0)
     usable = np.where(valid, mass, 0.)
@@ -138,8 +131,6 @@ def save_centers(centers, out):
     # Same pixel-center convention and cubic interpolation as the overlay script.
     axis = (np.arange(160) - 7.5) / 16
     grid = np.asarray(np.meshgrid(axis, axis, indexing='ij'))
-    normalized = minmax_rows(centers.reshape(2, 100)).reshape(2, 10, 10)
-    np.save(out / 'centers_normalized.npy', normalized)
 
     def save_image(scaled, filename):
         strength = map_coordinates(scaled, grid, order=3, mode='nearest')
@@ -154,17 +145,9 @@ def save_centers(centers, out):
     for i, center in enumerate(centers, 1):
         raw_visible = save_image(center / center.max() if center.max() > 0 else center,
                                  f'center_{i}.png')
-        normalized_visible = save_image(normalized[i-1], f'center_{i}_normalized.png')
-        if center.max() == center.min():
-            status = 'Spatially constant center; min-max cosine is undefined.'
-        elif not raw_visible:
-            status = f'Peak-scaled image renders one color; see center_{i}_normalized.png.'
-        else:
-            status = f'Spatial variation present; see center_{i}_normalized.png for full contrast.'
-        print(f'Center {i}: min={center.min():.8g}, max={center.max():.8g}. {status}')
+        print(f'Center {i}: min={center.min():.8g}, max={center.max():.8g}')
         diagnostics.append(dict(center=i, minimum=center.min(), maximum=center.max(),
-                                raw_png_varies=raw_visible, normalized_png_varies=normalized_visible,
-                                status=status))
+                                raw_png_varies=raw_visible, cosine_defined=bool(np.any(center))))
     pd.DataFrame(diagnostics).to_csv(out / 'center_diagnostics.csv', index=False)
 
 
@@ -221,7 +204,7 @@ def summarize(trials, emotions, out):
     ax.axhline(0, color='#394655', linewidth=.9)
     ax.set_xticks(x)
     ax.set_xticklabels([e.capitalize() for e in emotions])
-    ax.set(xlabel='Emotion\nPaired tests, Holm adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized cosine difference (cos₁ − cos₂) / (cos₁ + cos₂)',
+    ax.set(xlabel='Emotion\nPaired tests, Holm adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized cosine difference (cos₁ − cos₂) / (|cos₁| + |cos₂|)',
            title=f"Epoch {trials.epoch.iloc[0]} · Mean ± SEM across contributing actors")
     ax.legend(ncol=3, loc='upper left', bbox_to_anchor=(1, 1))
     fig.tight_layout()
@@ -294,7 +277,7 @@ def main():
     d = trials.norm_diff
     trials['center_class'] = pd.array(np.select([d > 0, d < 0], [1, 2], default=np.nan), dtype='Int64')
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= 'minmax_cosine_weighted'
+    base /= 'cosine_weighted'
     if args.map_key == 'signed':
         frames['signed_sum'] = np.concatenate(arrays, axis=0).reshape(-1, 100).sum(axis=1)
         base /= 'signed'
