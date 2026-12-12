@@ -1,4 +1,4 @@
-"""Fit spherical K-means centers on normalized heatmaps on the latest requested epoch and score all requested RAVDESS heatmaps."""
+"""Fit Euclidean K-means on unnormalized maps, then score min-max normalized maps by cosine similarity."""
 import argparse
 import csv
 import json
@@ -12,7 +12,8 @@ import pandas as pd
 from PIL import Image
 from scipy.ndimage import map_coordinates
 from scipy.stats import ttest_rel
-from sklearn.cluster import kmeans_plusplus
+from sklearn.cluster import KMeans
+from scipy.spatial.distance import cdist
 
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 
@@ -83,56 +84,33 @@ def minmax_rows(rows):
     return np.divide(shifted, span, out=np.zeros_like(shifted), where=span > 0)
 
 
-def spherical_kmeans(unit):
-    """Maximize total assigned cosine similarity over two unit-length centers."""
-    if len(unit) < 2 or np.allclose(unit, unit[0], rtol=0, atol=1e-12):
-        raise ValueError('Need two distinct spatial patterns among nonconstant reference maps.')
-    rng = np.random.RandomState(42)
-    best_centers, best_score = None, -np.inf
-    for _ in range(30):
-        centers, _ = kmeans_plusplus(unit, n_clusters=2, random_state=rng)
-        previous = None
-        for _ in range(300):
-            similarities = unit @ centers.T
-            labels = similarities.argmax(axis=1)
-            if labels.min() == labels.max():
-                break
-            if np.array_equal(labels, previous):
-                score = similarities.max(axis=1).sum()
-                if score > best_score:
-                    best_score, best_centers = score, centers.copy()
-                break
-            previous = labels
-            centers = np.stack([unit[labels == k].mean(axis=0) for k in range(2)])
-            centers /= np.linalg.norm(centers, axis=1, keepdims=True)
-    if best_centers is None:
-        raise ValueError('Spherical K-means could not fit two stable nonempty clusters.')
-    return best_centers
-
-
 def cluster_and_score(trials, maps):
     vectors = maps.reshape(-1, 100)
     frames = trials.loc[trials.index.repeat(8)].reset_index(drop=True)
     frames['tubelet'] = np.tile(np.arange(1, 9), len(trials))
     frames['relu_sum'] = vectors.sum(axis=1)
+    # Fit unnormalized maps after the selected signed or positive preprocessing only on the latest epoch. Zero maps have valid distances.
+    reference = frames.epoch.eq(frames.epoch.max()).to_numpy()
+    fit = vectors[reference]
+    if len(fit) < 2 or np.all(fit == fit[0]):
+        raise ValueError('Need two distinct heatmaps in the reference epoch.')
+    model = KMeans(n_clusters=2, random_state=42, n_init=30).fit(fit)
+    if np.unique(model.labels_).size != 2:
+        raise ValueError('K-means returned an empty cluster. Inspect the reference heatmap ranges.')
+    # Recompute means on original maps to preserve exact zeros in constant clusters.
+    centers = np.stack([fit[model.labels_ == k].mean(axis=0) for k in range(2)])
+    # Class 1 has the smaller total activation, class 2 the larger.
+    centers = centers[np.argsort(centers.sum(axis=1), kind='stable')]
+    distances = cdist(vectors, centers, metric='euclidean')
+    frames['cluster'] = distances.argmin(axis=1) + 1
+    frames['dist1'], frames['dist2'] = distances.T
     normalized = minmax_rows(vectors)
-    lengths = np.linalg.norm(normalized, axis=1)
-    valid = lengths > 0
-    unit = normalized[valid] / lengths[valid, None]
-    reference = frames.epoch.eq(frames.epoch.max()).to_numpy()[valid]
-    centers = spherical_kmeans(unit[reference])
-    similarities = unit @ centers.T
-    labels = similarities[reference].argmax(axis=1)
-    # Label by original activation only after fitting the spatial patterns.
-    raw_sum = frames.relu_sum.to_numpy()[valid][reference]
-    order = np.argsort([raw_sum[labels == k].mean() for k in range(2)], kind='stable')
-    centers = centers[order]
-    cosines = np.full((len(frames), 2), np.nan)
-    cosines[valid] = similarities[:, order].clip(0., 1.)
-    frames['cluster'] = pd.array([pd.NA] * len(frames), dtype='Int64')
-    frames.loc[valid, 'cluster'] = similarities[:, order].argmax(axis=1) + 1
+    references = minmax_rows(centers)
+    lengths = (np.linalg.norm(normalized, axis=1)[:, None]
+               * np.linalg.norm(references, axis=1)[None, :])
+    cosines = np.divide(normalized @ references.T, lengths,
+                        out=np.full_like(lengths, np.nan), where=lengths > 0).clip(0, 1)
     c1, c2 = cosines.T
-    frames['dist1'], frames['dist2'] = 1 - c1, 1 - c2
     frames['cos1'], frames['cos2'] = c1, c2
     frames['norm_diff'] = np.divide(c1 - c2, c1 + c2,
                                     out=np.full(len(frames), np.nan), where=(c1 + c2) > 0)
@@ -304,7 +282,7 @@ def main():
     d = trials.norm_diff
     trials['center_class'] = pd.array(np.select([d > 0, d < 0], [1, 2], default=np.nan), dtype='Int64')
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= 'minmax_spherical_cosine'
+    base /= 'minmax_cosine'
     if args.map_key == 'signed':
         frames.rename(columns={'relu_sum': 'signed_sum'}, inplace=True)
         base /= 'signed'
