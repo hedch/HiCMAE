@@ -231,6 +231,17 @@ def summarize_correctness(trials, emotions, out):
     stats.to_csv(out / 'summary_by_correctness.csv', na_rep='NA')
 
 
+def adjust_panel(panel):
+    """Holm-adjust planned paired tests within one panel and mark significance."""
+    bound = 0.
+    for rank, row in enumerate(sorted(panel, key=lambda r: np.nan_to_num(r['p_raw'], nan=1.))):
+        p = row['p_raw']
+        if np.isfinite(p):
+            bound = max(bound, min(1., (len(panel)-rank)*p))
+        row['p_holm'] = bound if np.isfinite(p) else np.nan
+        row['stars'] = '*' * sum(row['p_holm'] < a for a in (.05, .01, .001))
+
+
 def class_counts(trials, emotions, out):
     # Include actors who have no trials in a class, or no correct responses.
     keys = ['condition', 'emotion', 'center_class']
@@ -239,9 +250,12 @@ def class_counts(trials, emotions, out):
         names=keys + ['actor'])
     counts = (trials.groupby(keys + ['actor']).correct
               .agg(correct_trials='sum', assigned_trials='size').reindex(grid, fill_value=0))
+    counts = counts.sort_index()
     counts.to_csv(out / 'actor_class_counts.csv')
     stats = counts.groupby(level=keys).correct_trials.agg(['mean', 'sem', 'count'])
     stats.to_csv(out / 'correct_trials_by_class.csv')
+    results = []
+    peak = max(1., (stats['mean'] + stats['sem']).max())
     fig, axes = plt.subplots(3, 1, figsize=(12, 10), sharex=True, sharey=True)
     x = np.arange(len(emotions))
     for ax, condition in zip(axes, CONDITIONS.values()):
@@ -250,13 +264,36 @@ def class_counts(trials, emotions, out):
             group = stats.loc[condition].xs(k, level='center_class').loc[emotions]
             ax.bar(x+offset, group['mean'], width=.36, yerr=group['sem'], capsize=4,
                    label=f'Class {k}', color=color)
+        panel = []
+        for emotion in emotions:
+            pairs = counts.loc[(condition, emotion), 'correct_trials'].unstack('center_class')
+            delta = pairs[1] - pairs[2]
+            t, p = (ttest_rel(pairs[1], pairs[2]) if delta.nunique() > 1
+                    else (np.nan, np.nan))
+            panel.append(dict(epoch=trials.epoch.iloc[0], condition=condition, emotion=emotion,
+                              n=len(pairs), df=len(pairs)-1, class1_mean=pairs[1].mean(),
+                              class2_mean=pairs[2].mean(), mean_difference=delta.mean(),
+                              t=t, p_raw=p))
+        adjust_panel(panel)
+        results.extend(panel)
+        for i, row in enumerate(panel):
+            if row['stars']:
+                cell = stats.loc[(condition, row['emotion'])]
+                y = (cell['mean'] + cell['sem']).max() + .08 * peak
+                ax.plot([i-.19, i-.19, i+.19, i+.19],
+                        [y-.025*peak, y, y, y-.025*peak], color='#222222', lw=1.1)
+                ax.text(i, y, row['stars'], ha='center', va='bottom', fontsize=13)
+        ax.set_ylim(0, 1.25 * peak)
+    pd.DataFrame(results).to_csv(out / 'correct_trials_by_class_tests.csv', index=False, na_rep='NA')
     axes[-1].set_xticks(x)
     axes[-1].set_xticklabels([e.capitalize() for e in emotions])
     axes[1].set_ylabel('Correct trials per actor')
     fig.suptitle(f"Epoch {trials.epoch.iloc[0]} · Correct trials by class · Mean ± SEM across 24 actors")
     fig.legend(*axes[0].get_legend_handles_labels(), loc='upper center', ncol=2,
                bbox_to_anchor=(.5, .96), frameon=False)
-    fig.tight_layout(rect=(0, 0, 1, .93))
+    fig.text(.5, .015, 'Two-sided paired t-tests, Holm adjusted across emotions within each condition'
+             '     * p < .05     ** p < .01     *** p < .001', ha='center', fontsize=10)
+    fig.tight_layout(rect=(0, .04, 1, .93))
     return fig
 
 
@@ -285,14 +322,7 @@ def compare_epochs(trials, epochs, out):
                               early_mean=pairs[early].mean(), early_sem=pairs[early].sem(),
                               late_mean=pairs[late].mean(), late_sem=pairs[late].sem(),
                               mean_change=delta.mean(), t=t, p_raw=p))
-        # Holm adjustment within the three comparisons in this panel.
-        bound = 0.
-        for rank, row in enumerate(sorted(panel, key=lambda r: np.nan_to_num(r['p_raw'], nan=1.))):
-            p = row['p_raw']
-            if np.isfinite(p):
-                bound = max(bound, min(1., (len(panel)-rank)*p))
-            row['p_holm'] = bound if np.isfinite(p) else np.nan
-            row['stars'] = '*' * sum(row['p_holm'] < a for a in (.05, .01, .001))
+        adjust_panel(panel)
         results.extend(panel)
 
     stats = pd.DataFrame(results)
@@ -330,6 +360,18 @@ def compare_epochs(trials, epochs, out):
     plt.close(fig)
 
 
+def save_epoch_plots(plots):
+    for filename, figures in plots.items():
+        limits = [ax.get_ylim() for _, fig in figures for ax in fig.axes]
+        bottom = min(low for low, high in limits)
+        top = max(high for low, high in limits)
+        for folder, fig in figures:
+            for ax in fig.axes:
+                ax.set_ylim(bottom, top)
+            fig.savefig(folder / filename, dpi=200)
+            plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
@@ -339,7 +381,7 @@ def main():
     parser.add_argument('--heatmap-source', choices=('original', 'spatial-mean'), default='original',
                         help='Select explanation method within the original training run folder.')
     parser.add_argument('--from-trials', action='store_true',
-                        help='Use the two existing joint minmax_cosine trials.csv files for the new plot.')
+                        help='Refresh class-count and grouped epoch plots from existing joint trial CSVs.')
     args = parser.parse_args()
     config = json.loads((args.run_dir / 'experiment.json').read_text(encoding='utf-8'))
     epochs = sorted(args.epoch)
@@ -364,6 +406,11 @@ def main():
             if table.empty or not table.epoch.eq(epoch).all():
                 raise ValueError(f'Unexpected epoch or empty data in {path}')
             tables.append(table)
+        figures = []
+        for epoch, table in zip(epochs, tables):
+            folder = base / f'epoch_{epoch:03d}'
+            figures.append((folder, class_counts(table, config['emotions'], folder)))
+        save_epoch_plots({'correct_trials_by_class.png': figures})
         compare_epochs(pd.concat(tables, ignore_index=True), epochs, base)
         print('Results:', base)
         return
@@ -389,15 +436,7 @@ def main():
         performance = class_counts(subset, config['emotions'], out)
         plots['correct_trials_by_class.png'].append((out, performance))
 
-    for filename, figures in plots.items():
-        limits = [ax.get_ylim() for _, fig in figures for ax in fig.axes]
-        bottom = min(low for low, high in limits)
-        top = max(high for low, high in limits)
-        for folder, fig in figures:
-            for ax in fig.axes:
-                ax.set_ylim(bottom, top)
-            fig.savefig(folder / filename, dpi=200)
-            plt.close(fig)
+    save_epoch_plots(plots)
     if joint:
         compare_epochs(trials, epochs, base)
     print('Results:', base)
