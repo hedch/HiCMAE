@@ -104,7 +104,9 @@ def load_pretrained(model, path):
     kept = {key: value for key, value in state.items() if key in target
             and not key.startswith(('wv.', 'wa.', 'wf.', 'heads.')) and value.shape == target[key].shape}
     model.load_state_dict(kept, strict=False)
-    print('Loaded %d encoder tensors; initialized selected heads: %s' % (len(kept), ', '.join(model.logit_terms)))
+    print(f'Loaded {len(kept)} pretrained tensors into {type(model).__name__}.')
+    if hasattr(model, 'logit_terms'):
+        print('Selected output heads:', ', '.join(model.logit_terms))
 
 
 if __name__ == '__main__':
