@@ -1,8 +1,9 @@
-"""Six actor holdouts with audiovisual training and fusion-only emotion logits."""
+"""Six actor holdouts with audiovisual training and selectable fusion-only or original HiCMAE classification."""
 import argparse
 import multiprocessing
 import random
 from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,24 @@ import torch.nn.functional as F
 import run_ravdess_actor_mlp as actor
 import run_ravdess_fusion as fusion
 from video_loss_explanations import VideoAttentionCapture, query_relevance
+
+
+def make_model(args):
+    if args.classifier == 'fusion-only':
+        return fusion.make_model(args)
+
+    # Native forward_features pools the two unimodal and two fused streams,
+    # concatenates them, then applies joint LayerNorm before the linear head.
+    from modeling_finetune_av import AudioVisionTransformer
+    heads = args.embed_dim // 64
+    return AudioVisionTransformer(
+        img_size=160, patch_size=16, all_frames=16,
+        embed_dim=args.embed_dim, num_heads=heads, depth=args.depth,
+        img_size_audio=(256, 128), patch_size_audio=16,
+        embed_dim_audio=args.embed_dim, num_heads_audio=heads, depth_audio=args.depth,
+        fusion_depth=args.fusion_depth, fusion_num_heads=heads,
+        num_classes=len(actor.EMOTIONS), qkv_bias=True,
+        norm_layer=partial(torch.nn.LayerNorm, eps=1e-6), drop_path_rate=args.drop_path)
 
 
 def explain(model, loaders, rows, folder, device):
@@ -83,7 +102,7 @@ def train_fold(args, groups, fold, rows, folder):
     for name, records in splits.items():
         actor.data.write_csv(folder / (name + '.csv'), records)
     loaders = actor.data.make_loaders(splits, args, assigned_conditions=True)
-    model = fusion.make_model(args)
+    model = make_model(args)
     if args.checkpoint:
         fusion.load_pretrained(model, args.checkpoint)
     model.to(args.device)
@@ -136,6 +155,8 @@ def main():
     for name in ('video-root', 'audio-root', 'output-dir'):
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--checkpoint')
+    parser.add_argument('--classifier', choices=('fusion-only', 'all-encoders'), default='fusion-only',
+                        help='Use the two fusion heads or the native HiCMAE concatenated classifier.')
     parser.add_argument('--explain-each-epoch', action='store_true',
                         help='Save per-trial explanation matrices after every epoch.')
     devices = parser.add_mutually_exclusive_group()
@@ -154,7 +175,8 @@ def main():
     parser.add_argument('--noise-rms', type=float, default=.05)
     args = parser.parse_args()
     args.classification = 'six-way'
-    args.heads = ['fusion_video', 'fusion_audio']
+    args.heads = (['fusion_video', 'fusion_audio'] if args.classifier == 'fusion-only'
+                  else list(fusion.HEAD_NAMES))
     args.neutral_frame_policy = 'first'
     root = Path(args.output_dir)
     if root.exists() and any(root.iterdir()):
