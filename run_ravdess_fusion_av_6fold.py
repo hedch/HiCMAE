@@ -1,4 +1,4 @@
-"""Six actor holdouts with audiovisual training and selectable fusion-only or original HiCMAE classification."""
+"""Six actor holdouts with shuffled AV, VO and AO training and selectable fusion-only or original HiCMAE classification."""
 import argparse
 import multiprocessing
 import random
@@ -96,8 +96,10 @@ def train_fold(args, groups, fold, rows, folder):
         if row['actor'] in test_actors:
             splits['test'].append(dict(row))
         else:
-            splits['train'].append(dict(row, condition='both', noise_seed=seed))
-    actor.data.attach_test_controls({'test': splits['test']}, rows, seed)
+            splits['train'].append(dict(row))
+    actor.data.attach_test_controls(splits, rows, seed)
+    # Expand only after the actor split. The loader shuffles these assigned rows each epoch.
+    splits['train'] = actor.data.expand_training_rows(splits['train'])
     folder.mkdir()
     for name, records in splits.items():
         actor.data.write_csv(folder / (name + '.csv'), records)
@@ -193,7 +195,8 @@ def main():
         parser.error('Expected eligible speech trials for all 24 actors.')
     groups = actor.actor_groups(args.seed)
     root.mkdir(parents=True, exist_ok=True)
-    actor.save_json(root / 'experiment.json', dict(vars(args), groups=groups, emotions=actor.EMOTIONS))
+    actor.save_json(root / 'experiment.json', dict(vars(args), groups=groups, emotions=actor.EMOTIONS,
+                                                   training_conditions=list(actor.TEST)))
     if args.fold_gpus is None:
         totals = run_folds(args, args.device, range(1, 7), groups, rows, root)
     else:
