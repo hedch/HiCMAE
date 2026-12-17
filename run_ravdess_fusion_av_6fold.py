@@ -179,6 +179,8 @@ def main():
     args.classification = 'six-way'
     args.heads = (['fusion_video', 'fusion_audio'] if args.classifier == 'fusion-only'
                   else list(fusion.HEAD_NAMES))
+    # AO uses spatial white noise during training and the actor's neutral frame at test.
+    args.training_audio_only_visual = 'gaussian_noise'
     args.neutral_frame_policy = 'first'
     root = Path(args.output_dir)
     if root.exists() and any(root.iterdir()):
