@@ -71,18 +71,20 @@ def main():
     args = parser.parse_args()
     root = args.run_dir
     config = json.loads((root / 'experiment.json').read_text(encoding='utf-8'))
+    training = config.get('training_conditions', ['both'])
+    train_label = 'Train (' + ' + '.join(CONDITIONS[c] for c in training) + ')'
     epochs, emotions = config['epochs'], config['emotions']
     out = root / 'analysis' / args.map_key
     out.mkdir(parents=True, exist_ok=True)
     histories, final, pairs = [], [], []
     for fold in range(1, 7):
         folder = root / f'fold_{fold:02d}'
-        train = pd.read_csv(folder / 'training.csv').assign(condition='Train (AV)')
+        train = pd.read_csv(folder / 'training.csv').assign(condition=train_label)
         test = pd.read_csv(folder / 'test_by_epoch.csv')
         test['condition'] = test.condition.map(CONDITIONS)
         history = pd.concat([train, test], ignore_index=True)
         coverage = history.groupby(['epoch', 'condition']).size()
-        expected = pd.MultiIndex.from_product([range(1, epochs + 1), ['Train (AV)', *CONDITIONS.values()]])
+        expected = pd.MultiIndex.from_product([range(1, epochs + 1), [train_label, *CONDITIONS.values()]])
         if len(history) != len(expected) or not coverage.reindex(expected).eq(1).all():
             raise ValueError(f'Incomplete or duplicate accuracy records in {folder}')
         histories.append(history.assign(fold=fold, accuracy_pct=100 * history.accuracy))
