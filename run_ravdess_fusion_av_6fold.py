@@ -138,6 +138,37 @@ def erase_video(video, indices, rows, probability):
                 break
 
 
+def mix_training_batch(video, audio, labels, indices, rows, args):
+    """Mix only within a condition, sharing the batch draw across eligible pairs."""
+    targets = F.one_hot(labels, num_classes=len(actor.EMOTIONS)).float()
+    if not (args.mixup or args.cutmix) or np.random.rand() >= args.mixup_prob:
+        return targets
+    from mixup import cutmix_bbox_and_lam
+    cut = args.cutmix > 0 and (not args.mixup or np.random.rand() < args.mixup_switch_prob)
+    alpha = args.cutmix if cut else args.mixup
+    lam = float(np.random.beta(alpha, alpha))
+    if cut:
+        (y0, y1, x0, x1), lam = cutmix_bbox_and_lam(video.shape, lam)
+        lam = float(lam)
+    groups = {}
+    for pos, idx in enumerate(indices.tolist()):
+        groups.setdefault(rows[idx]['condition'], []).append(pos)
+    for condition, positions in groups.items():
+        if len(positions) < 2 or (cut and condition == 'audio_neutral'):
+            continue
+        # The loader already shuffles. A cyclic shift avoids self-pairs in odd groups.
+        partners = positions[1:] + positions[:1]
+        if condition != 'audio_neutral':
+            if cut:
+                video[positions, ..., y0:y1, x0:x1] = video[partners, ..., y0:y1, x0:x1]
+            else:
+                video[positions] = torch.lerp(video[positions], video[partners], 1 - lam)
+        if condition != 'video_noise':
+            audio[positions] = torch.lerp(audio[positions], audio[partners], 1 - lam)
+        targets[positions] = torch.lerp(targets[positions], targets[partners], 1 - lam)
+    return targets
+
+
 def train_epoch(model, loader, optimizer, args, epoch, use_bf16):
     model.train()
     updates = math.ceil(len(loader) / args.accum_steps)
@@ -150,10 +181,11 @@ def train_epoch(model, loader, optimizer, args, epoch, use_bf16):
             # The loader keeps the last partial batch. Weight each example equally.
             window = min(args.batch_size * args.accum_steps, len(loader.dataset) - count)
         erase_video(video, indices, loader.dataset.rows, args.erase_prob)
-        labels = labels.to(args.device)
+        targets = mix_training_batch(video, audio, labels, indices, loader.dataset.rows, args)
+        targets = targets.to(args.device)
         with torch.autocast(device_type='cuda', enabled=use_bf16, dtype=torch.bfloat16):
             logits = model(video.to(args.device), audio.to(args.device))
-        loss = F.cross_entropy(logits.float(), labels, reduction='sum',
+        loss = F.cross_entropy(logits.float(), targets, reduction='sum',
                                label_smoothing=args.label_smoothing)
         if not torch.isfinite(loss):
             raise ValueError('Nonfinite training loss')
@@ -164,7 +196,9 @@ def train_epoch(model, loader, optimizer, args, epoch, use_bf16):
             optimizer.zero_grad(set_to_none=True)
             steps += 1
         loss_sum += loss.item()
-        correct += (logits.detach().argmax(1) == labels).sum().item()
+        # Expected accuracy against the mixture before label smoothing.
+        prediction = logits.detach().argmax(1, keepdim=True)
+        correct += targets.gather(1, prediction).sum().item()
         count += len(labels)
     return dict(epoch=epoch, accuracy=correct / count, loss=loss_sum / count,
                 optimizer_steps=steps, last_head_lr=lr, samples=count, bf16=use_bf16)
@@ -262,6 +296,10 @@ def main():
     parser.add_argument('--warmup-epochs', type=int, default=5)
     parser.add_argument('--layer-decay', type=float, default=.75)
     parser.add_argument('--erase-prob', type=float, default=.25)
+    parser.add_argument('--mixup', type=float, default=.8, help='Mixup alpha, 0 disables')
+    parser.add_argument('--cutmix', type=float, default=1., help='CutMix alpha, 0 disables')
+    parser.add_argument('--mixup-prob', type=float, default=1., help='Batch probability of mixing')
+    parser.add_argument('--mixup-switch-prob', type=float, default=.5, help='CutMix probability if both enabled')
     parser.add_argument('--label-smoothing', type=float, default=.1)
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--weight-decay', type=float, default=.05)
@@ -275,6 +313,10 @@ def main():
         parser.error('Use positive accumulation steps and LR, and nonnegative warm-up epochs.')
     if not 0 < args.layer_decay <= 1 or not 0 <= args.erase_prob <= 1 or not 0 <= args.label_smoothing < 1:
         parser.error('Expected layer decay in (0,1], erase probability in [0,1], smoothing in [0,1).')
+    if not all(math.isfinite(x) and x >= 0 for x in (args.mixup, args.cutmix)):
+        parser.error('Mixup and CutMix alpha must be finite and nonnegative.')
+    if not 0 <= args.mixup_prob <= 1 or not 0 <= args.mixup_switch_prob <= 1:
+        parser.error('Mixing probabilities must be between 0 and 1.')
     args.effective_batch_size = args.batch_size * args.accum_steps
     args.classification = 'six-way'
     args.heads = (['fusion_video', 'fusion_audio'] if args.classifier == 'fusion-only'
