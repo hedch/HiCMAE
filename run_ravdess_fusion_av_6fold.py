@@ -1,5 +1,6 @@
 """Six actor holdouts with shuffled AV, VO and AO training and selectable fusion-only or original HiCMAE classification."""
 import argparse
+import math
 import multiprocessing
 import random
 from concurrent.futures import ProcessPoolExecutor
@@ -83,6 +84,92 @@ def explain(model, loaders, rows, folder, device):
         actor.data.write_csv(dest / 'single_head_retest.csv', records)
 
 
+def make_optimizer(model, args):
+    """Parallel unimodal stages, then fusion, then the classifier at peak LR."""
+    last = args.depth + args.fusion_depth + 1
+    groups = {}
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        stage = last
+        if 'patch_embed' in name or 'pos_embed' in name or 'cls_token' in name:
+            stage = 0
+        elif '.blocks.' in name:
+            stage = int(name.split('.blocks.')[1].split('.')[0]) + 1
+            if name.startswith('encoder_fusion.'):
+                stage += args.depth
+        groups.setdefault(stage, []).append(param)
+    return torch.optim.AdamW([
+        dict(params=params, lr_scale=args.layer_decay ** (last - stage))
+        for stage, params in sorted(groups.items())
+    ], lr=args.lr, weight_decay=args.weight_decay)
+
+
+def update_lr(optimizer, args, step, updates_per_epoch):
+    """Linear warm-up then cosine decay. Step is zero-based across the fold."""
+    total = args.epochs * updates_per_epoch
+    warm = min(args.warmup_epochs, args.epochs - 1) * updates_per_epoch
+    if step < warm:
+        factor = (step + 1) / warm
+    else:
+        progress = (step - warm) / max(1, total - warm)
+        factor = .5 * (1 + math.cos(math.pi * progress))
+    lr = args.lr * factor
+    for group in optimizer.param_groups:
+        group['lr'] = lr * group['lr_scale']
+    return lr
+
+
+def erase_video(video, indices, rows, probability):
+    """In-place on the CPU batch. Use one rectangle throughout each real clip."""
+    if not probability:
+        return
+    height, width = video.shape[-2:]
+    for clip, index in zip(video, indices.tolist()):
+        if rows[index]['condition'] not in ('both', 'video_noise') or random.random() >= probability:
+            continue
+        for _ in range(10):
+            area = random.uniform(.02, 1 / 3) * height * width
+            ratio = math.exp(random.uniform(math.log(.3), math.log(1 / .3)))
+            h, w = round(math.sqrt(area * ratio)), round(math.sqrt(area / ratio))
+            if 0 < h < height and 0 < w < width:
+                y, x = random.randint(0, height - h), random.randint(0, width - w)
+                clip[..., y:y+h, x:x+w] = 0  # Channel mean in normalized space.
+                break
+
+
+def train_epoch(model, loader, optimizer, args, epoch, use_bf16):
+    model.train()
+    updates = math.ceil(len(loader) / args.accum_steps)
+    correct = count = steps = 0
+    loss_sum = 0.
+    optimizer.zero_grad(set_to_none=True)
+    for i, (video, audio, labels, indices) in enumerate(loader):
+        if i % args.accum_steps == 0:
+            lr = update_lr(optimizer, args, (epoch - 1) * updates + steps, updates)
+            # The loader keeps the last partial batch. Weight each example equally.
+            window = min(args.batch_size * args.accum_steps, len(loader.dataset) - count)
+        erase_video(video, indices, loader.dataset.rows, args.erase_prob)
+        labels = labels.to(args.device)
+        with torch.autocast(device_type='cuda', enabled=use_bf16, dtype=torch.bfloat16):
+            logits = model(video.to(args.device), audio.to(args.device))
+        loss = F.cross_entropy(logits.float(), labels, reduction='sum',
+                               label_smoothing=args.label_smoothing)
+        if not torch.isfinite(loss):
+            raise ValueError('Nonfinite training loss')
+        (loss / window).backward()
+        if (i + 1) % args.accum_steps == 0 or i + 1 == len(loader):
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            steps += 1
+        loss_sum += loss.item()
+        correct += (logits.detach().argmax(1) == labels).sum().item()
+        count += len(labels)
+    return dict(epoch=epoch, accuracy=correct / count, loss=loss_sum / count,
+                optimizer_steps=steps, last_head_lr=lr, samples=count, bf16=use_bf16)
+
+
 def train_fold(args, groups, fold, rows, folder):
     seed = args.seed + fold
     random.seed(seed)
@@ -108,16 +195,18 @@ def train_fold(args, groups, fold, rows, folder):
     if args.checkpoint:
         fusion.load_pretrained(model, args.checkpoint)
     model.to(args.device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs)
+    optimizer = make_optimizer(model, args)
+    use_bf16 = (args.precision == 'auto' and torch.device(args.device).type == 'cuda'
+                and torch.cuda.is_bf16_supported())
+    print(f'Fold {fold}: effective batch {args.effective_batch_size}, '
+          f'training precision {"BF16" if use_bf16 else "FP32"}', flush=True)
     test_history = []
     scores = {}
     history = []
     for epoch in range(1, args.epochs + 1):
         loaders['train'].dataset.epoch = epoch - 1
-        records = actor.run_pass(model, loaders['train'], args, optimizer)
-        metrics = actor.data.classification_metrics(records)
-        history.append(dict(epoch=epoch, accuracy=metrics['accuracy'], loss=metrics['loss']))
+        metrics = train_epoch(model, loaders['train'], optimizer, args, epoch, use_bf16)
+        history.append(metrics)
         actor.data.write_csv(folder / 'training.csv', history)
         for cond in actor.TEST:
             records = actor.run_pass(model, loaders['test_' + cond], args)
@@ -130,7 +219,6 @@ def train_fold(args, groups, fold, rows, folder):
         actor.data.write_csv(folder / 'test_by_epoch.csv', test_history)
         if args.explain_each_epoch and epoch < args.epochs:
             explain(model, loaders, splits['test'], folder / f'epoch_{epoch:03d}', args.device)
-        schedule.step()
         print(f'Fold {fold}, epoch {epoch}: training accuracy {metrics["accuracy"]:.3f}', flush=True)
     torch.save(model.state_dict(), folder / 'final.pth')
     actor.save_json(folder / 'test_metrics.json', scores)
@@ -167,7 +255,14 @@ def main():
                          help='Three CUDA indices, each running two consecutive folds.')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--epochs', type=int, default=30)
-    parser.add_argument('--batch-size', type=int, default=4)
+    parser.add_argument('--batch-size', type=int, default=8, help='Physical batch per GPU')
+    parser.add_argument('--accum-steps', type=int, default=7)
+    parser.add_argument('--precision', choices=('auto', 'fp32'), default='auto',
+                        help='Auto uses BF16 training on supported CUDA devices, FP32 otherwise')
+    parser.add_argument('--warmup-epochs', type=int, default=5)
+    parser.add_argument('--layer-decay', type=float, default=.75)
+    parser.add_argument('--erase-prob', type=float, default=.25)
+    parser.add_argument('--label-smoothing', type=float, default=.1)
     parser.add_argument('--lr', type=float, default=1e-4)
     parser.add_argument('--weight-decay', type=float, default=.05)
     parser.add_argument('--embed-dim', type=int, choices=(384, 512), default=512)
@@ -176,6 +271,11 @@ def main():
     parser.add_argument('--drop-path', type=float, default=.1)
     parser.add_argument('--noise-rms', type=float, default=.05)
     args = parser.parse_args()
+    if args.accum_steps < 1 or args.warmup_epochs < 0 or not args.lr > 0:
+        parser.error('Use positive accumulation steps and LR, and nonnegative warm-up epochs.')
+    if not 0 < args.layer_decay <= 1 or not 0 <= args.erase_prob <= 1 or not 0 <= args.label_smoothing < 1:
+        parser.error('Expected layer decay in (0,1], erase probability in [0,1], smoothing in [0,1).')
+    args.effective_batch_size = args.batch_size * args.accum_steps
     args.classification = 'six-way'
     args.heads = (['fusion_video', 'fusion_audio'] if args.classifier == 'fusion-only'
                   else list(fusion.HEAD_NAMES))
