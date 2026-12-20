@@ -1,8 +1,7 @@
-"""Fit two shared Euclidean K-means centers on trial means from two epochs.
+"""Pool two epochs of signed eight-frame means for two-cluster analysis.
 
-After ReLU, cluster the mean of eight individually min-max scaled frames.
-For scoring, min-max scale the mean of the eight unscaled ReLU frames and
-each center separately, then calculate (cos1 - cos2) / (cos1 + cos2).
+Fit on min-max scaled signed means. Score min-max scaled rectified means
+against independently min-max scaled centers. Positive scores favor center 1.
 """
 import argparse
 import csv
@@ -22,14 +21,10 @@ from sklearn.cluster import KMeans
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 
 
-def trial_vectors(signed):
+def trial_mean(signed):
     if signed.shape != (8, 10, 10) or not np.isfinite(signed).all():
         raise ValueError('Expected a finite 8 x 10 x 10 signed array')
-    frames = np.maximum(signed.astype(np.float64), 0).reshape(8, 100)
-    # Constant frames contribute zeros to the eight-frame clustering average.
-    fit_mean = minmax_rows(frames).mean(axis=0)
-    raw_mean = frames.mean(axis=0)
-    return np.stack([fit_mean, raw_mean])
+    return signed.mean(axis=0, dtype=np.float64).reshape(100)
 
 
 def read_trials(root, epoch, config):
@@ -52,7 +47,7 @@ def read_trials(root, epoch, config):
                 for row in csv.DictReader(handle):
                     path = folder / row['heatmap']
                     with np.load(path, allow_pickle=False) as archive:
-                        pair = trial_vectors(archive['signed'])
+                        mean = trial_mean(archive['signed'])
                     label = int(row['label'])
                     if label not in range(len(emotions)):
                         raise ValueError(f'Invalid emotion label in {index}')
@@ -71,7 +66,7 @@ def read_trials(root, epoch, config):
                                         prediction=prediction, correct=int(prediction == label),
                                         correctness='Correct' if prediction == label else 'Incorrect',
                                         retest_prediction=retest, retest_correct=int(retest == label)))
-                    vectors.append(pair)
+                    vectors.append(mean)
     trials = pd.DataFrame(records)
     expected = pd.MultiIndex.from_product([range(1, 25), emotions, CONDITIONS.values()])
     counts = trials.groupby(['actor', 'emotion', 'condition']).size()
@@ -96,47 +91,91 @@ def scoring_centers(centers):
     return scaled.reshape(centers.shape)
 
 
-def cluster_and_score(trials, vectors):
-    """Pool both epochs for fitting, keeping similarity preprocessing separate."""
-    if vectors.shape != (len(trials), 2, 100) or trials.epoch.nunique() != 2:
-        raise ValueError('Expected a fit and a scoring vector per trial across two epochs.')
-    fit_means, means = vectors[:, 0], vectors[:, 1]
-    valid = np.ptp(fit_means, axis=1) > 0
+def spherical_kmeans(x, n_init=30, max_iter=300):
+    """Two cosine clusters for nonnegative unit vectors. Keep the best converged start."""
+    if len(x) < 2 or np.allclose(x, x[0], rtol=0, atol=1e-12):
+        raise ValueError('Need two distinct nonconstant normalized heatmaps.')
+    rng = np.random.default_rng(42)
+    best_score, best = -np.inf, None
+    for _ in range(n_init):
+        first = x[rng.integers(len(x))]
+        # For unit vectors, half the squared chord length equals cosine distance.
+        weights = np.square(x - first).sum(axis=1)
+        second = x[rng.choice(len(x), p=weights / weights.sum())]
+        centers = np.stack([first, second])
+        previous = None
+        for _ in range(max_iter):
+            similarity = x @ centers.T
+            labels = similarity.argmax(axis=1)
+            if labels.min() == labels.max():
+                break
+            if np.array_equal(labels, previous):
+                score = similarity.max(axis=1).sum()
+                if score > best_score:
+                    best_score, best = score, (centers, labels)
+                break
+            previous = labels
+            sums = np.stack([x[labels == k].sum(axis=0) for k in range(2)])
+            centers = sums / np.linalg.norm(sums, axis=1, keepdims=True)
+    if best is None:
+        raise ValueError('No stable two-cluster solution. Check variation in individual heatmaps.')
+    return best
+
+
+def cluster_and_score(trials, means, clustering='euclidean', similarity='cosine'):
+    """Apply both transforms to the same signed trial average."""
+    if means.shape != (len(trials), 100) or trials.epoch.nunique() != 2:
+        raise ValueError('Expected one signed trial mean per record across two epochs.')
+    rectified = np.maximum(means, 0)
+    valid = np.ptp(means, axis=1) > 0
     trials['valid_map'] = valid
-    trials['valid_score_map'] = np.ptp(means, axis=1) > 0
+    trials['valid_score_map'] = np.ptp(rectified, axis=1) > 0
     for epoch, group in trials.groupby('epoch'):
         print(f'Epoch {epoch}: {group.valid_map.sum()} usable for clustering, '
               f'{group.valid_score_map.sum()} usable for scoring out of {len(group)} trials.')
         if not group.valid_map.any():
             raise ValueError(f'No spatially varying clustering maps for epoch {epoch}.')
-    # Do not normalize again after averaging for K-means.
-    fit = fit_means[valid]
-    if np.allclose(fit, fit[0], rtol=0, atol=1e-12):
-        raise ValueError('Need at least two distinct normalized trial means.')
-    labels = KMeans(n_clusters=2, n_init=30, max_iter=300, random_state=42).fit_predict(fit)
-    if np.unique(labels).size != 2:
-        raise ValueError('Euclidean K-means returned an empty cluster.')
-    # Preserve center numbering by increasing mean activation before scaling.
+    fit = minmax_rows(means[valid])
+    if clustering == 'cosine':
+        fit /= np.linalg.norm(fit, axis=1, keepdims=True)
+        centers, labels = spherical_kmeans(fit)
+    else:
+        if np.allclose(fit, fit[0], rtol=0, atol=1e-12):
+            raise ValueError('Need at least two distinct normalized trial means.')
+        labels = KMeans(n_clusters=2, n_init=30, max_iter=300, random_state=42).fit_predict(fit)
+        if np.unique(labels).size != 2:
+            raise ValueError('Euclidean K-means returned an empty cluster.')
+        centers = np.stack([fit[labels == k].mean(axis=0) for k in range(2)])
+    # Number centers by increasing mean signed activation before scaling.
     activation = means[valid].sum(axis=1)
     order = np.argsort([activation[labels == k].mean() for k in range(2)], kind='stable')
-    centers = np.stack([fit[labels == k].mean(axis=0) for k in order])
+    centers = centers[order]
     assigned = np.argsort(order)[labels]
     trials['fit_cluster'] = pd.array([pd.NA] * len(trials), dtype='Int64')
     trials.loc[valid, 'fit_cluster'] = assigned + 1
     trials['fit_distance'] = np.nan
-    trials.loc[valid, 'fit_distance'] = np.linalg.norm(fit - centers[assigned], axis=1)
+    if clustering == 'cosine':
+        fit_dist = 1 - np.einsum('ij,ij->i', fit, centers[assigned]).clip(0, 1)
+    else:
+        fit_dist = np.linalg.norm(fit - centers[assigned], axis=1)
+    trials.loc[valid, 'fit_distance'] = fit_dist
 
-    # K-means membership uses raw centroids. Similarity uses min-max scaled copies.
-    normalized = minmax_rows(means)
+    normalized = minmax_rows(rectified)
     normalized[~trials.valid_score_map.to_numpy()] = np.nan
     references = scoring_centers(centers)
-    normalized /= np.linalg.norm(normalized, axis=1, keepdims=True)
-    references /= np.linalg.norm(references, axis=1, keepdims=True)
-    c1, c2 = (normalized @ references.T).clip(0, 1).T
-    trials['cos1'], trials['cos2'] = c1, c2
-    trials['dist1'], trials['dist2'] = 1 - c1, 1 - c2
-    trials['norm_diff'] = np.divide(c1 - c2, c1 + c2, out=np.full(len(trials), np.nan),
-                                    where=(c1 + c2) > 0)
+    if similarity == 'cosine':
+        normalized /= np.linalg.norm(normalized, axis=1, keepdims=True)
+        references /= np.linalg.norm(references, axis=1, keepdims=True)
+        c1, c2 = (normalized @ references.T).clip(0, 1).T
+        trials['cos1'], trials['cos2'] = c1, c2
+        trials['dist1'], trials['dist2'] = 1 - c1, 1 - c2
+        numerator, denominator = c1 - c2, c1 + c2
+    else:
+        d1, d2 = (np.linalg.norm(normalized - center, axis=1) for center in references)
+        trials['dist1'], trials['dist2'] = d1, d2
+        numerator, denominator = d2 - d1, d1 + d2
+    trials['norm_diff'] = np.divide(numerator, denominator, out=np.full(len(trials), np.nan),
+                                    where=denominator > 0)
     return centers.reshape(2, 10, 10)
 
 
@@ -176,7 +215,7 @@ def save_centers(centers, out):
     pd.DataFrame(diagnostics).to_csv(out / 'center_diagnostics.csv', index=False)
 
 
-def summarize(trials, emotions, out):
+def summarize(trials, emotions, out, metric):
     trials.to_csv(out / 'trials.csv', index=False, na_rep='NA')
     actors = (trials.groupby(['actor', 'emotion', 'condition']).norm_diff
               .agg(actor_mean='mean', valid_trials='count').reset_index())
@@ -226,7 +265,8 @@ def summarize(trials, emotions, out):
     ax.axhline(0, color='#394655', linewidth=.9)
     ax.set_xticks(x)
     ax.set_xticklabels([e.capitalize() for e in emotions])
-    ax.set(xlabel='Emotion\nPaired tests, Bonferroni adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized cosine difference (cos₁ − cos₂) / (cos₁ + cos₂)',
+    ax.set(xlabel='Emotion\nPaired tests, Bonferroni adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel=('Normalized cosine difference (cos₁ − cos₂) / (cos₁ + cos₂)'
+               if metric == 'cosine' else 'Normalized distance difference (d₂ − d₁) / (d₁ + d₂)'),
            title=f"Epoch {trials.epoch.iloc[0]} · Mean ± SEM across contributing actors")
     ax.legend(ncol=3, loc='upper left', bbox_to_anchor=(1, 1))
     fig.tight_layout()
@@ -328,7 +368,10 @@ def main():
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
     parser.add_argument('--epoch', '--epochs', nargs=2, type=int, required=True)
     parser.add_argument('--map-key', choices=('positive',), default='positive',
-                        help='Apply ReLU before averaging the eight heatmaps.')
+                        help='ReLU applies only to scoring, after signed averaging.')
+    methods = ('euclidean', 'cosine')
+    parser.add_argument('--clustering', '--cluster-method', choices=methods, default='euclidean')
+    parser.add_argument('--similarity', '--similarity-method', choices=methods, default='cosine')
     parser.add_argument('--heatmap-source', choices=('original', 'spatial-mean'), default='original',
                         help='Select explanation method within the original training run folder.')
     parser.add_argument('--from-trials', action='store_true',
@@ -342,7 +385,7 @@ def main():
     if args.heatmap_source == 'spatial-mean':
         source_root /= 'retest_spatial_mean'
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= Path('minmax_cosine') / 'pooled_frame_minmax_means' / f'joint_{epochs[0]:03d}_{epochs[1]:03d}'
+    base /= Path('signed_trial_means') / f'cluster_{args.clustering}_similarity_{args.similarity}' / f'joint_{epochs[0]:03d}_{epochs[1]:03d}'
     if args.from_trials:
         tables = []
         for epoch in epochs:
@@ -360,7 +403,7 @@ def main():
         return
     tables, arrays = zip(*(read_trials(source_root, e, config) for e in epochs))
     trials = pd.concat(tables, ignore_index=True)
-    centers = cluster_and_score(trials, np.concatenate(arrays, axis=0))
+    centers = cluster_and_score(trials, np.concatenate(arrays, axis=0), args.clustering, args.similarity)
     d = trials.norm_diff
     trials['center_class'] = pd.array(np.select([d > 0, d < 0], [1, 2], default=np.nan), dtype='Int64')
     base.mkdir(parents=True, exist_ok=True)
@@ -374,7 +417,7 @@ def main():
         out.mkdir(parents=True, exist_ok=True)
         subset = trials[trials.epoch == epoch].copy()
         print('Epoch', epoch, 'unclassified trials (zero or undefined):', subset.center_class.isna().sum())
-        similarity = summarize(subset, config['emotions'], out)
+        similarity = summarize(subset, config['emotions'], out, args.similarity)
         plots['normalized_difference.png'].append((out, similarity))
         summarize_correctness(subset, config['emotions'], out)
         performance = class_counts(subset, config['emotions'], out)
