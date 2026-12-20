@@ -1,7 +1,6 @@
-"""Pool two epochs of signed eight-frame means for two-cluster analysis.
-
-Fit on min-max scaled signed means. Score min-max scaled rectified means
-against independently min-max scaled centers. Positive scores favor center 1.
+"""Apply ReLU to each of eight maps before both analyses.
+Cluster the mean of individually min-max scaled frames across both epochs.
+Score the min-max scaled mean of rectified frames against min-max scaled centers.
 """
 import argparse
 import csv
@@ -21,10 +20,14 @@ from sklearn.cluster import KMeans
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 
 
-def trial_mean(signed):
+def trial_vectors(signed):
     if signed.shape != (8, 10, 10) or not np.isfinite(signed).all():
         raise ValueError('Expected a finite 8 x 10 x 10 signed array')
-    return signed.mean(axis=0, dtype=np.float64).reshape(100)
+    frames = np.maximum(signed.astype(np.float64), 0).reshape(8, 100)
+    # Constant frames contribute zeros to the eight-frame clustering average.
+    fit_mean = minmax_rows(frames).mean(axis=0)
+    raw_mean = frames.mean(axis=0)
+    return np.stack([fit_mean, raw_mean])
 
 
 def read_trials(root, epoch, config):
@@ -47,7 +50,7 @@ def read_trials(root, epoch, config):
                 for row in csv.DictReader(handle):
                     path = folder / row['heatmap']
                     with np.load(path, allow_pickle=False) as archive:
-                        mean = trial_mean(archive['signed'])
+                        pair = trial_vectors(archive['signed'])
                     label = int(row['label'])
                     if label not in range(len(emotions)):
                         raise ValueError(f'Invalid emotion label in {index}')
@@ -66,7 +69,7 @@ def read_trials(root, epoch, config):
                                         prediction=prediction, correct=int(prediction == label),
                                         correctness='Correct' if prediction == label else 'Incorrect',
                                         retest_prediction=retest, retest_correct=int(retest == label)))
-                    vectors.append(mean)
+                    vectors.append(pair)
     trials = pd.DataFrame(records)
     expected = pd.MultiIndex.from_product([range(1, 25), emotions, CONDITIONS.values()])
     counts = trials.groupby(['actor', 'emotion', 'condition']).size()
@@ -122,20 +125,21 @@ def spherical_kmeans(x, n_init=30, max_iter=300):
     return best
 
 
-def cluster_and_score(trials, means, clustering='euclidean', similarity='cosine'):
-    """Apply both transforms to the same signed trial average."""
-    if means.shape != (len(trials), 100) or trials.epoch.nunique() != 2:
-        raise ValueError('Expected one signed trial mean per record across two epochs.')
-    rectified = np.maximum(means, 0)
-    valid = np.ptp(means, axis=1) > 0
+def cluster_and_score(trials, vectors, clustering='euclidean', similarity='cosine'):
+    """Pool both epochs for fitting, keeping similarity preprocessing separate."""
+    if vectors.shape != (len(trials), 2, 100) or trials.epoch.nunique() != 2:
+        raise ValueError('Expected a fit and a scoring vector per trial across two epochs.')
+    fit_means, means = vectors[:, 0], vectors[:, 1]
+    valid = np.ptp(fit_means, axis=1) > 0
     trials['valid_map'] = valid
-    trials['valid_score_map'] = np.ptp(rectified, axis=1) > 0
+    trials['valid_score_map'] = np.ptp(means, axis=1) > 0
     for epoch, group in trials.groupby('epoch'):
         print(f'Epoch {epoch}: {group.valid_map.sum()} usable for clustering, '
               f'{group.valid_score_map.sum()} usable for scoring out of {len(group)} trials.')
         if not group.valid_map.any():
             raise ValueError(f'No spatially varying clustering maps for epoch {epoch}.')
-    fit = minmax_rows(means[valid])
+    # Do not normalize again after averaging for K-means.
+    fit = fit_means[valid]
     if clustering == 'cosine':
         fit /= np.linalg.norm(fit, axis=1, keepdims=True)
         centers, labels = spherical_kmeans(fit)
@@ -146,7 +150,7 @@ def cluster_and_score(trials, means, clustering='euclidean', similarity='cosine'
         if np.unique(labels).size != 2:
             raise ValueError('Euclidean K-means returned an empty cluster.')
         centers = np.stack([fit[labels == k].mean(axis=0) for k in range(2)])
-    # Number centers by increasing mean signed activation before scaling.
+    # Number centers by increasing mean rectified activation before scaling.
     activation = means[valid].sum(axis=1)
     order = np.argsort([activation[labels == k].mean() for k in range(2)], kind='stable')
     centers = centers[order]
@@ -160,7 +164,7 @@ def cluster_and_score(trials, means, clustering='euclidean', similarity='cosine'
         fit_dist = np.linalg.norm(fit - centers[assigned], axis=1)
     trials.loc[valid, 'fit_distance'] = fit_dist
 
-    normalized = minmax_rows(rectified)
+    normalized = minmax_rows(means)
     normalized[~trials.valid_score_map.to_numpy()] = np.nan
     references = scoring_centers(centers)
     if similarity == 'cosine':
@@ -368,7 +372,7 @@ def main():
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
     parser.add_argument('--epoch', '--epochs', nargs=2, type=int, required=True)
     parser.add_argument('--map-key', choices=('positive',), default='positive',
-                        help='ReLU applies only to scoring, after signed averaging.')
+                        help='Apply ReLU to each frame before both analyses.')
     methods = ('euclidean', 'cosine')
     parser.add_argument('--clustering', '--cluster-method', choices=methods, default='euclidean')
     parser.add_argument('--similarity', '--similarity-method', choices=methods, default='cosine')
@@ -385,7 +389,7 @@ def main():
     if args.heatmap_source == 'spatial-mean':
         source_root /= 'retest_spatial_mean'
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= Path('signed_trial_means') / f'cluster_{args.clustering}_similarity_{args.similarity}' / f'joint_{epochs[0]:03d}_{epochs[1]:03d}'
+    base /= Path('relu_first_trial_means') / f'cluster_{args.clustering}_similarity_{args.similarity}' / f'joint_{epochs[0]:03d}_{epochs[1]:03d}'
     if args.from_trials:
         tables = []
         for epoch in epochs:
