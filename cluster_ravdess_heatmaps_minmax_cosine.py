@@ -1,7 +1,8 @@
-"""Fit two Euclidean K-means centers on individual heatmaps from all trials at the latest selected epoch.
+"""Fit two shared Euclidean K-means centers on trial means from two epochs.
 
-Each of the eight maps per trial is min-max scaled and L2 normalized independently.
-Score each map by (d2 - d1) / (d1 + d2) using Euclidean distances to min-max and L2 normalized centers."""
+Apply ReLU before temporal averaging. Min-max scale each trial mean and each
+fitted center independently, then score each trial by (d2 - d1) / (d1 + d2).
+"""
 import argparse
 import csv
 import json
@@ -20,16 +21,13 @@ from sklearn.cluster import KMeans
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 
 
-def trial_maps(signed, map_key='positive'):
+def trial_mean(signed):
     if signed.shape != (8, 10, 10) or not np.isfinite(signed).all():
         raise ValueError('Expected a finite 8 x 10 x 10 signed array')
-    values = signed.astype(np.float64)
-    if map_key == 'positive':
-        values = np.maximum(values, 0)
-    return values.reshape(8, 100)
+    return np.maximum(signed.astype(np.float64), 0).mean(axis=0).reshape(100)
 
 
-def read_trials(root, epoch, config, map_key='positive'):
+def read_trials(root, epoch, config):
     records, vectors = [], []
     emotions = config['emotions']
     for fold in range(1, 7):
@@ -49,7 +47,7 @@ def read_trials(root, epoch, config, map_key='positive'):
                 for row in csv.DictReader(handle):
                     path = folder / row['heatmap']
                     with np.load(path, allow_pickle=False) as archive:
-                        maps = trial_maps(archive['signed'], map_key)
+                        mean_map = trial_mean(archive['signed'])
                     label = int(row['label'])
                     if label not in range(len(emotions)):
                         raise ValueError(f'Invalid emotion label in {index}')
@@ -68,7 +66,7 @@ def read_trials(root, epoch, config, map_key='positive'):
                                         prediction=prediction, correct=int(prediction == label),
                                         correctness='Correct' if prediction == label else 'Incorrect',
                                         retest_prediction=retest, retest_correct=int(retest == label)))
-                    vectors.append(maps)
+                    vectors.append(mean_map)
     trials = pd.DataFrame(records)
     expected = pd.MultiIndex.from_product([range(1, 25), emotions, CONDITIONS.values()])
     counts = trials.groupby(['actor', 'emotion', 'condition']).size()
@@ -87,57 +85,47 @@ def minmax_rows(rows):
 
 
 def scoring_centers(centers):
-    """Apply the same per-map min-max and L2 scaling used for individual inputs."""
     scaled = minmax_rows(centers.reshape(2, 100))
-    norms = np.linalg.norm(scaled, axis=1, keepdims=True)
-    if np.any(norms == 0):
-        raise ValueError('Cannot normalize a spatially constant cluster center for scoring.')
-    return (scaled / norms).reshape(centers.shape)
+    if np.any(scaled.max(axis=1) == 0):
+        raise ValueError('Cannot min-max normalize a spatially constant center.')
+    return scaled.reshape(centers.shape)
 
 
-def cluster_and_score(trials, maps):
-    vectors = maps.reshape(-1, 100)
-    frames = trials.loc[trials.index.repeat(8)].reset_index(drop=True)
-    frames['tubelet'] = np.tile(np.arange(1, 9), len(trials))
-    frames['relu_sum'] = vectors.sum(axis=1)
-    # Each tubelet is an observation. Correctness is retained only as metadata.
-    normalized = minmax_rows(vectors)
-    reference = frames.epoch.eq(frames.epoch.max()).to_numpy()
-    valid = normalized.max(axis=1) > 0
-    print('Constant reference heatmaps excluded (no spatial variation):', int((reference & ~valid).sum()))
-    reference &= valid
-    normalized[valid] /= np.linalg.norm(normalized[valid], axis=1, keepdims=True)
-    normalized[~valid] = np.nan
-    fit = normalized[reference]
-    if len(fit) < 2 or np.allclose(fit, fit[0], rtol=0, atol=1e-12):
-        raise ValueError('Need two distinct nonconstant normalized heatmaps.')
-    model = KMeans(n_clusters=2, n_init=30, max_iter=300, random_state=42).fit(fit)
-    labels = model.labels_
+def cluster_and_score(trials, means):
+    """Fit both epochs together and reuse the same trial vectors for scoring."""
+    if means.shape != (len(trials), 100) or trials.epoch.nunique() != 2:
+        raise ValueError('Expected one 10 x 10 trial mean per record across two epochs.')
+    normalized = minmax_rows(means)
+    valid = np.ptp(means, axis=1) > 0
+    trials['valid_map'] = valid
+    for epoch, group in trials.groupby('epoch'):
+        print(f'Epoch {epoch}: {group.valid_map.sum()} usable trial means, '
+              f'{(~group.valid_map).sum()} constant maps excluded.')
+        if not group.valid_map.any():
+            raise ValueError(f'No spatially varying trial means for epoch {epoch}.')
+    fit = normalized[valid]
+    if np.allclose(fit, fit[0], rtol=0, atol=1e-12):
+        raise ValueError('Need at least two distinct normalized trial means.')
+    labels = KMeans(n_clusters=2, n_init=30, max_iter=300, random_state=42).fit_predict(fit)
     if np.unique(labels).size != 2:
         raise ValueError('Euclidean K-means returned an empty cluster.')
-    # Ordinary arithmetic centroids, without spherical renormalization.
-    centers = np.stack([fit[labels == k].mean(axis=0) for k in range(2)])
-    # Preserve the class convention by sorting AFTER fitting on normalized patterns.
-    activation = vectors[reference].sum(axis=1)
+    # Preserve center numbering by increasing mean activation before scaling.
+    activation = means[valid].sum(axis=1)
     order = np.argsort([activation[labels == k].mean() for k in range(2)], kind='stable')
-    centers = centers[order]
-    frames['fit_cluster'] = pd.array([pd.NA] * len(frames), dtype='Int64')
+    centers = np.stack([fit[labels == k].mean(axis=0) for k in order])
     assigned = np.argsort(order)[labels]
-    frames.loc[reference, 'fit_cluster'] = assigned + 1
-    # Scoring uses normalized copies. Fit diagnostics retain the original centroids.
+    trials['fit_cluster'] = pd.array([pd.NA] * len(trials), dtype='Int64')
+    trials.loc[valid, 'fit_cluster'] = assigned + 1
+    trials['fit_distance'] = np.nan
+    trials.loc[valid, 'fit_distance'] = np.linalg.norm(fit - centers[assigned], axis=1)
+
+    # K-means membership uses raw centroids. Similarity uses min-max scaled copies.
+    normalized[~valid] = np.nan
     d1, d2 = (np.linalg.norm(normalized - center, axis=1) for center in scoring_centers(centers))
-    frames['dist1'], frames['dist2'] = d1, d2
-    frames['fit_distance'] = np.nan
-    frames.loc[reference, 'fit_distance'] = np.linalg.norm(fit - centers[assigned], axis=1)
-    frames['cluster'] = pd.array(np.select([d1 < d2, d2 < d1], [1, 2], default=np.nan), dtype='Int64')
-    # Positive means closer to center 1. Average scores only after normalizing each map.
-    frames['norm_diff'] = np.divide(d2 - d1, d1 + d2,
-                                    out=np.full(len(frames), np.nan), where=(d1 + d2) > 0)
-    grouped = frames.groupby(frames.index // 8)
-    for column in ('dist1', 'dist2', 'norm_diff'):
-        trials[column] = grouped[column].mean().to_numpy()
-    trials['valid_tubelets'] = grouped.norm_diff.count().to_numpy()
-    return centers.reshape(2, 10, 10), frames
+    trials['dist1'], trials['dist2'] = d1, d2
+    trials['norm_diff'] = np.divide(d2 - d1, d1 + d2, out=np.full(len(trials), np.nan),
+                                    where=(d1 + d2) > 0)
+    return centers.reshape(2, 10, 10)
 
 
 def save_centers(centers, out):
@@ -311,69 +299,6 @@ def class_counts(trials, emotions, out):
     return fig
 
 
-def compare_epochs(trials, epochs, out):
-    """Pair actor means across the two epochs within each condition and emotion group."""
-    groups = [('happy', 'sad', 'surprised', 'disgusted'), ('angry', 'fearful')]
-    conditions = list(CONDITIONS.values())
-    early, late = epochs
-    results, actor_tables = [], []
-    for group in groups:
-        title = ', '.join(e.capitalize() for e in group)
-        subset = trials[trials.emotion.isin(group)]
-        means = subset.groupby(['condition', 'actor', 'epoch']).norm_diff.mean().unstack('epoch')
-        panel = []
-        for condition in conditions:
-            pairs = means.loc[condition, [early, late]].replace([np.inf, -np.inf], np.nan).dropna()
-            if len(pairs) < 2:
-                raise ValueError(f'Fewer than two valid pairs for {title}, {condition}')
-            actor_tables.append(pairs.rename(columns={e: f'epoch_{e}' for e in epochs})
-                                .reset_index().assign(emotions=title, condition=condition))
-            delta = pairs[late] - pairs[early]
-            t, p = (ttest_rel(pairs[late], pairs[early]) if delta.nunique() > 1
-                    else (np.nan, np.nan))
-            panel.append(dict(emotions=title, condition=condition, n=len(pairs), df=len(pairs)-1,
-                              early_epoch=early, late_epoch=late,
-                              early_mean=pairs[early].mean(), early_sem=pairs[early].sem(),
-                              late_mean=pairs[late].mean(), late_sem=pairs[late].sem(),
-                              mean_change=delta.mean(), t=t, p_raw=p))
-        adjust_panel(panel)
-        results.extend(panel)
-
-    stats = pd.DataFrame(results)
-    stats.to_csv(out / 'epoch_group_tests.csv', index=False, na_rep='NA')
-    pd.concat(actor_tables).to_csv(out / 'epoch_group_actor_means.csv', index=False)
-    fig, axes = plt.subplots(1, 2, figsize=(12, 5.6), sharey=True)
-    x = np.arange(len(conditions))
-    low = min(0., (stats.early_mean-stats.early_sem).min(), (stats.late_mean-stats.late_sem).min())
-    high = max(0., (stats.early_mean+stats.early_sem).max(), (stats.late_mean+stats.late_sem).max())
-    pad = max(high-low, .001) * .085
-    for ax, (title, data) in zip(axes, stats.groupby('emotions', sort=False)):
-        ax.axhline(0, color='#455568', lw=.8)
-        for offset, label, epoch, color in [(-.19, 'early', early, '#3272A1'),
-                                            (.19, 'late', late, '#D47531')]:
-            ax.bar(x+offset, data[label+'_mean'], width=.36, yerr=data[label+'_sem'],
-                   color=color, capsize=4, label=f'Epoch {epoch}')
-        for i, row in enumerate(data.itertuples()):
-            if row.stars:
-                y = max(0., row.early_mean+row.early_sem, row.late_mean+row.late_sem) + pad
-                ax.plot([i-.19, i-.19, i+.19, i+.19], [y-.25*pad, y, y, y-.25*pad],
-                        color='#222222', lw=1.1)
-                ax.text(i, y, row.stars, va='bottom', ha='center', fontsize=14)
-        ax.set_title(title, fontsize=13, pad=12)
-        ax.set_xticks(x)
-        ax.set_xticklabels(conditions)
-        ax.set_ylim(low-pad, high+3*pad)
-        ax.spines['top'].set_visible(False)
-        ax.spines['right'].set_visible(False)
-    axes[0].set_ylabel('Normalized Euclidean distance difference')
-    fig.legend(*axes[0].get_legend_handles_labels(), loc='upper center', ncol=2, frameon=False)
-    fig.text(.5, .035, 'Actor means ± SEM     Two-sided paired t-tests, Bonferroni adjusted within panel'
-             '     * p < .05     ** p < .01     *** p < .001', ha='center', fontsize=10)
-    fig.tight_layout(rect=(0, .075, 1, .91))
-    fig.savefig(out / 'epoch_group_comparison.png', dpi=200)
-    plt.close(fig)
-
-
 def save_epoch_plots(plots):
     for filename, figures in plots.items():
         limits = [ax.get_ylim() for _, fig in figures for ax in fig.axes]
@@ -389,30 +314,24 @@ def save_epoch_plots(plots):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
-    parser.add_argument('--epoch', nargs='+', type=int, required=True)
-    parser.add_argument('--map-key', choices=('signed', 'positive'), default='positive',
-                        help='Use signed values or apply ReLU during analysis (default: positive).')
+    parser.add_argument('--epoch', '--epochs', nargs=2, type=int, required=True)
+    parser.add_argument('--map-key', choices=('positive',), default='positive',
+                        help='Apply ReLU before averaging the eight heatmaps.')
     parser.add_argument('--heatmap-source', choices=('original', 'spatial-mean'), default='original',
                         help='Select explanation method within the original training run folder.')
     parser.add_argument('--from-trials', action='store_true',
-                        help='Refresh class-count and grouped epoch plots from existing joint trial CSVs.')
+                        help='Refresh class-count plots from existing joint trial CSVs.')
     args = parser.parse_args()
     config = json.loads((args.run_dir / 'experiment.json').read_text(encoding='utf-8'))
     epochs = sorted(args.epoch)
-    if len(epochs) > 2 or len(set(epochs)) != len(epochs) or not 1 <= epochs[0] <= epochs[-1] <= config['epochs']:
-        parser.error(f"Choose one or two distinct epochs from 1 to {config['epochs']}.")
+    if epochs[0] == epochs[1] or not 1 <= epochs[0] <= epochs[-1] <= config['epochs']:
+        parser.error(f"Choose two distinct epochs from 1 to {config['epochs']}.")
     source_root = args.run_dir
     if args.heatmap_source == 'spatial-mean':
         source_root /= 'retest_spatial_mean'
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= Path('minmax_euclidean') / 'all_tubelets_normalized_centers'
-    if args.map_key == 'signed':
-        base /= 'signed'
-    joint = len(epochs) == 2
-    base /= (f'joint_{epochs[0]:03d}_{epochs[1]:03d}' if joint else f'epoch_{epochs[0]:03d}')
+    base /= Path('minmax_euclidean') / 'pooled_trial_means' / f'joint_{epochs[0]:03d}_{epochs[1]:03d}'
     if args.from_trials:
-        if not joint:
-            parser.error('--from-trials requires two epochs.')
         tables = []
         for epoch in epochs:
             path = base / f'epoch_{epoch:03d}' / 'trials.csv'
@@ -425,30 +344,23 @@ def main():
             folder = base / f'epoch_{epoch:03d}'
             figures.append((folder, class_counts(table, config['emotions'], folder)))
         save_epoch_plots({'correct_trials_by_class.png': figures})
-        compare_epochs(pd.concat(tables, ignore_index=True), epochs, base)
         print('Results:', base)
         return
-    tables, arrays = zip(*(read_trials(source_root, e, config, args.map_key) for e in epochs))
+    tables, arrays = zip(*(read_trials(source_root, e, config) for e in epochs))
     trials = pd.concat(tables, ignore_index=True)
-    centers, frames = cluster_and_score(trials, np.concatenate(arrays, axis=0))
+    centers = cluster_and_score(trials, np.concatenate(arrays, axis=0))
     d = trials.norm_diff
     trials['center_class'] = pd.array(np.select([d > 0, d < 0], [1, 2], default=np.nan), dtype='Int64')
-    if args.map_key == 'signed':
-        frames.rename(columns={'relu_sum': 'signed_sum'}, inplace=True)
     base.mkdir(parents=True, exist_ok=True)
     save_centers(centers, base)
-    members = frames.loc[frames.fit_cluster.notna(),
-                         ['epoch', 'fold', 'actor', 'emotion', 'condition', 'video', 'heatmap',
-                          'tubelet', 'correct', 'retest_correct', 'fit_cluster', 'fit_distance']]
-    members.to_csv(base / 'clustering_tubelets.csv', index=False)
-    print(f'Epoch {epochs[-1]}: fitted {len(members)} individual heatmaps. '
-          f'Cluster sizes: {members.fit_cluster.value_counts().sort_index().to_dict()}')
+    members = trials.loc[trials.valid_map]
+    members.to_csv(base / 'clustering_trials.csv', index=False, na_rep='NA')
+    print('Pooled cluster sizes:', members.fit_cluster.value_counts().sort_index().to_dict())
     plots = {'normalized_difference.png': [], 'correct_trials_by_class.png': []}
     for epoch in epochs:
-        out = base / f'epoch_{epoch:03d}' if joint else base
+        out = base / f'epoch_{epoch:03d}'
         out.mkdir(parents=True, exist_ok=True)
         subset = trials[trials.epoch == epoch].copy()
-        frames[frames.epoch == epoch].to_csv(out / 'tubelets.csv', index=False, na_rep='NA')
         print('Epoch', epoch, 'unclassified trials (zero or undefined):', subset.center_class.isna().sum())
         similarity = summarize(subset, config['emotions'], out)
         plots['normalized_difference.png'].append((out, similarity))
@@ -457,8 +369,6 @@ def main():
         plots['correct_trials_by_class.png'].append((out, performance))
 
     save_epoch_plots(plots)
-    if joint:
-        compare_epochs(trials, epochs, base)
     print('Results:', base)
 
 
