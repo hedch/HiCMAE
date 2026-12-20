@@ -1,4 +1,4 @@
-"""Export 160 x 160 RGB overlays from saved six-fold fusion explanations."""
+"""Export 160 x 160 RGB overlays grouped by single-head retest correctness."""
 import argparse
 import csv
 import json
@@ -40,7 +40,7 @@ def overlay_frames(frames, signed, map_key='positive'):
         yield np.rint(255 * (0.5 * frame + 0.5 * rgb)).clip(0, 255).astype(np.uint8)
 
 
-def export_condition(source, destination, condition, config):
+def export_condition(source, destination, fold_name, condition, config):
     with (source / 'single_head_retest.csv').open(encoding='utf-8-sig', newline='') as handle:
         rows = list(csv.DictReader(handle))
     if not rows:
@@ -49,7 +49,15 @@ def export_condition(source, destination, condition, config):
         row['noise_seed'] = int(row['noise_seed'])
         row['label'] = int(row['label'])
         row['condition'] = condition
+        # In single_head_retest.csv, prediction belongs to the single-head model.
+        # original_prediction is from the unmodified model and is never used here.
+        prediction = int(row['prediction'])
+        row['retest_group'] = 'correct' if prediction == row['label'] else 'incorrect'
     dataset = make_loaders({'test': rows}, config)['test_' + condition].dataset
+    folders = {group: destination / group / fold_name / condition
+               for group in ('correct', 'incorrect')}
+    for folder in folders.values():
+        folder.mkdir(parents=True, exist_ok=True)
     for index, row in enumerate(rows):
         path = source / row['heatmap']
         with np.load(path, allow_pickle=False) as maps:
@@ -58,11 +66,13 @@ def export_condition(source, destination, condition, config):
         # Undo ImageNet normalization after the original crop and resize.
         frames = video.permute(1, 2, 3, 0).numpy()
         frames = np.clip(frames * [.229, .224, .225] + [.485, .456, .406], 0, 1)
-        folder = destination / path.stem
+        folder = folders[row['retest_group']] / path.stem
         folder.mkdir(parents=True, exist_ok=True)
         for number, image in enumerate(overlay_frames(frames, signed, config.map_key), start=1):
             Image.fromarray(image).save(folder / f'heatmap_{number:02d}_frame_{2 * number - 1:02d}.png')
-    print(f'{destination}: {len(rows)} trials', flush=True)
+    n_correct = sum(row['retest_group'] == 'correct' for row in rows)
+    print(f'{destination} {fold_name} {condition}: {n_correct} correct, '
+          f'{len(rows) - n_correct} incorrect (single-head retest)', flush=True)
 
 
 def main():
@@ -94,9 +104,9 @@ def main():
                 source = parent / 'explanations' / condition
                 if not (source / 'single_head_retest.csv').is_file():
                     parser.error(f'Missing {args.heatmap_source} explanations in {source}.')
-                jobs.append((source, output / base.name / condition, condition))
-    for source, destination, condition in jobs:
-        export_condition(source, destination, condition, config)
+                jobs.append((source, output, base.name, condition))
+    for source, destination, fold_name, condition in jobs:
+        export_condition(source, destination, fold_name, condition, config)
 
 
 if __name__ == '__main__':
