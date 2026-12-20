@@ -172,6 +172,7 @@ def mix_training_batch(video, audio, labels, indices, rows, args):
 def train_epoch(model, loader, optimizer, args, epoch, use_bf16):
     model.train()
     updates = math.ceil(len(loader) / args.accum_steps)
+    credit_by_actor = {}
     correct = count = steps = 0
     loss_sum = 0.
     optimizer.zero_grad(set_to_none=True)
@@ -198,9 +199,16 @@ def train_epoch(model, loader, optimizer, args, epoch, use_bf16):
         loss_sum += loss.item()
         # Expected accuracy against the mixture before label smoothing.
         prediction = logits.detach().argmax(1, keepdim=True)
-        correct += targets.gather(1, prediction).sum().item()
+        credit = targets.gather(1, prediction).flatten()
+        correct += credit.sum().item()
+        for idx, value in zip(indices.tolist(), credit.tolist()):
+            person = loader.dataset.rows[idx]['actor']
+            credit_by_actor.setdefault(person, []).append(value)
         count += len(labels)
-    return dict(epoch=epoch, accuracy=correct / count, loss=loss_sum / count,
+    actor_stats = [dict(epoch=epoch, condition='Train', actor=person,
+                        accuracy=sum(values) / len(values), samples=len(values))
+                   for person, values in sorted(credit_by_actor.items())]
+    return dict(actor_stats=actor_stats, epoch=epoch, accuracy=correct / count, loss=loss_sum / count,
                 optimizer_steps=steps, last_head_lr=lr, samples=count, bf16=use_bf16)
 
 
@@ -234,16 +242,24 @@ def train_fold(args, groups, fold, rows, folder):
                 and torch.cuda.is_bf16_supported())
     print(f'Fold {fold}: effective batch {args.effective_batch_size}, '
           f'training precision {"BF16" if use_bf16 else "FP32"}', flush=True)
+    actor_history = []
     test_history = []
     scores = {}
     history = []
     for epoch in range(1, args.epochs + 1):
         loaders['train'].dataset.epoch = epoch - 1
         metrics = train_epoch(model, loaders['train'], optimizer, args, epoch, use_bf16)
+        actor_history.extend(metrics.pop('actor_stats'))
         history.append(metrics)
         actor.data.write_csv(folder / 'training.csv', history)
         for cond in actor.TEST:
             records = actor.run_pass(model, loaders['test_' + cond], args)
+            by_actor = {}
+            for record in records:
+                by_actor.setdefault(record['actor'], []).append(record['correct'])
+            for person, hits in sorted(by_actor.items()):
+                actor_history.append(dict(epoch=epoch, condition=cond, actor=person,
+                                          accuracy=sum(hits) / len(hits), samples=len(hits)))
             result = actor.data.classification_metrics(records)
             scores[cond] = result
             test_history.append(dict(epoch=epoch, condition=cond, accuracy=result['accuracy'],
@@ -251,6 +267,7 @@ def train_fold(args, groups, fold, rows, folder):
             if epoch == args.epochs:
                 actor.data.write_csv(folder / f'test_{cond}.csv', records)
         actor.data.write_csv(folder / 'test_by_epoch.csv', test_history)
+        actor.data.write_csv(folder / 'accuracy_by_actor.csv', actor_history)
         if args.explain_each_epoch and epoch < args.epochs:
             explain(model, loaders, splits['test'], folder / f'epoch_{epoch:03d}', args.device)
         print(f'Fold {fold}, epoch {epoch}: training accuracy {metrics["accuracy"]:.3f}', flush=True)
