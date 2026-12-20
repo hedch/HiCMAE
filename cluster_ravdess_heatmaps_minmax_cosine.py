@@ -1,7 +1,7 @@
 """Fit two Euclidean K-means centers on individual heatmaps from all trials at the latest selected epoch.
 
 Each of the eight maps per trial is min-max scaled and L2 normalized independently.
-All trials retain their original frame-wise min-max cosine scoring for analysis."""
+Score each map by (d2 - d1) / (d1 + d2) using Euclidean distances to the fitted centers."""
 import argparse
 import csv
 import json
@@ -95,10 +95,11 @@ def cluster_and_score(trials, maps):
     normalized = minmax_rows(vectors)
     reference = frames.epoch.eq(frames.epoch.max()).to_numpy()
     valid = normalized.max(axis=1) > 0
-    print('Constant reference heatmaps excluded (undefined cosine):', int((reference & ~valid).sum()))
+    print('Constant reference heatmaps excluded (no spatial variation):', int((reference & ~valid).sum()))
     reference &= valid
+    normalized[valid] /= np.linalg.norm(normalized[valid], axis=1, keepdims=True)
+    normalized[~valid] = np.nan
     fit = normalized[reference]
-    fit /= np.linalg.norm(fit, axis=1, keepdims=True)
     if len(fit) < 2 or np.allclose(fit, fit[0], rtol=0, atol=1e-12):
         raise ValueError('Need two distinct nonconstant normalized heatmaps.')
     model = KMeans(n_clusters=2, n_init=30, max_iter=300, random_state=42).fit(fit)
@@ -114,26 +115,17 @@ def cluster_and_score(trials, maps):
     frames['fit_cluster'] = pd.array([pd.NA] * len(frames), dtype='Int64')
     assigned = np.argsort(order)[labels]
     frames.loc[reference, 'fit_cluster'] = assigned + 1
+    # Score every epoch in the fitting space, using unmodified K-means centroids.
+    d1, d2 = (np.linalg.norm(normalized - center, axis=1) for center in centers)
+    frames['dist1'], frames['dist2'] = d1, d2
     frames['fit_distance'] = np.nan
-    frames.loc[reference, 'fit_distance'] = np.linalg.norm(fit - centers[assigned], axis=1)
-    # Retain cosine similarity to the assigned center as a diagnostic only.
-    directions = centers / np.linalg.norm(centers, axis=1, keepdims=True)
-    frames['fit_cosine'] = np.nan
-    frames.loc[reference, 'fit_cosine'] = np.einsum('ij,ij->i', fit, directions[assigned]).clip(0, 1)
-    references = minmax_rows(centers)
-    lengths = (np.linalg.norm(normalized, axis=1)[:, None]
-               * np.linalg.norm(references, axis=1)[None, :])
-    cosines = np.divide(normalized @ references.T, lengths,
-                        out=np.full_like(lengths, np.nan), where=lengths > 0).clip(0, 1)
-    c1, c2 = cosines.T
-    # Frame-level distances refer to the existing min-max cosine scoring step.
-    frames['dist1'], frames['dist2'] = 1 - c1, 1 - c2
-    frames['cluster'] = pd.array(np.select([c1 > c2, c2 > c1], [1, 2], default=np.nan), dtype='Int64')
-    frames['cos1'], frames['cos2'] = c1, c2
-    frames['norm_diff'] = np.divide(c1 - c2, c1 + c2,
-                                    out=np.full(len(frames), np.nan), where=(c1 + c2) > 0)
+    frames.loc[reference, 'fit_distance'] = np.where(assigned == 0, d1[reference], d2[reference])
+    frames['cluster'] = pd.array(np.select([d1 < d2, d2 < d1], [1, 2], default=np.nan), dtype='Int64')
+    # Positive means closer to center 1. Average scores only after normalizing each map.
+    frames['norm_diff'] = np.divide(d2 - d1, d1 + d2,
+                                    out=np.full(len(frames), np.nan), where=(d1 + d2) > 0)
     grouped = frames.groupby(frames.index // 8)
-    for column in ('dist1', 'dist2', 'cos1', 'cos2', 'norm_diff'):
+    for column in ('dist1', 'dist2', 'norm_diff'):
         trials[column] = grouped[column].mean().to_numpy()
     trials['valid_tubelets'] = grouped.norm_diff.count().to_numpy()
     return centers.reshape(2, 10, 10), frames
@@ -162,7 +154,7 @@ def save_centers(centers, out):
                                  f'center_{i}.png')
         normalized_visible = save_image(normalized[i-1], f'center_{i}_normalized.png')
         if center.max() == center.min():
-            status = 'Spatially constant center; min-max cosine is undefined.'
+            status = 'Spatially constant center. No variation to display.'
         elif not raw_visible:
             status = f'Peak-scaled image renders one color; see center_{i}_normalized.png.'
         else:
@@ -224,7 +216,7 @@ def summarize(trials, emotions, out):
     ax.axhline(0, color='#394655', linewidth=.9)
     ax.set_xticks(x)
     ax.set_xticklabels([e.capitalize() for e in emotions])
-    ax.set(xlabel='Emotion\nPaired tests, Bonferroni adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized cosine difference (cos₁ − cos₂) / (cos₁ + cos₂)',
+    ax.set(xlabel='Emotion\nPaired tests, Bonferroni adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized Euclidean distance difference (d₂ − d₁) / (d₁ + d₂)',
            title=f"Epoch {trials.epoch.iloc[0]} · Mean ± SEM across contributing actors")
     ax.legend(ncol=3, loc='upper left', bbox_to_anchor=(1, 1))
     fig.tight_layout()
@@ -363,7 +355,7 @@ def compare_epochs(trials, epochs, out):
         ax.set_ylim(low-pad, high+3*pad)
         ax.spines['top'].set_visible(False)
         ax.spines['right'].set_visible(False)
-    axes[0].set_ylabel('Normalized cosine difference')
+    axes[0].set_ylabel('Normalized Euclidean distance difference')
     fig.legend(*axes[0].get_legend_handles_labels(), loc='upper center', ncol=2, frameon=False)
     fig.text(.5, .035, 'Actor means ± SEM     Two-sided paired t-tests, Bonferroni adjusted within panel'
              '     * p < .05     ** p < .01     *** p < .001', ha='center', fontsize=10)
@@ -403,7 +395,7 @@ def main():
     if args.heatmap_source == 'spatial-mean':
         source_root /= 'retest_spatial_mean'
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= Path('minmax_cosine') / 'all_tubelets_euclidean'
+    base /= Path('minmax_euclidean') / 'all_tubelets_euclidean'
     if args.map_key == 'signed':
         base /= 'signed'
     joint = len(epochs) == 2
@@ -437,7 +429,7 @@ def main():
     save_centers(centers, base)
     members = frames.loc[frames.fit_cluster.notna(),
                          ['epoch', 'fold', 'actor', 'emotion', 'condition', 'video', 'heatmap',
-                          'tubelet', 'correct', 'retest_correct', 'fit_cluster', 'fit_distance', 'fit_cosine']]
+                          'tubelet', 'correct', 'retest_correct', 'fit_cluster', 'fit_distance']]
     members.to_csv(base / 'clustering_tubelets.csv', index=False)
     print(f'Epoch {epochs[-1]}: fitted {len(members)} individual heatmaps. '
           f'Cluster sizes: {members.fit_cluster.value_counts().sort_index().to_dict()}')
