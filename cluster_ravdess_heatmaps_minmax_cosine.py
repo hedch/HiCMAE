@@ -1,4 +1,7 @@
-"""Fit Euclidean K-means on unnormalized maps, then score min-max normalized maps by cosine similarity."""
+"""Fit two Euclidean centers on correct test trials at the latest selected epoch.
+
+Each eligible trial contributes one unnormalized mean of eight preprocessed maps.
+All trials retain their original frame-wise min-max cosine scoring for analysis."""
 import argparse
 import csv
 import json
@@ -89,18 +92,22 @@ def cluster_and_score(trials, maps):
     frames = trials.loc[trials.index.repeat(8)].reset_index(drop=True)
     frames['tubelet'] = np.tile(np.arange(1, 9), len(trials))
     frames['relu_sum'] = vectors.sum(axis=1)
-    # Fit unnormalized maps after the selected signed or positive preprocessing only on the latest epoch. Zero maps have valid distances.
-    reference = frames.epoch.eq(frames.epoch.max()).to_numpy()
-    fit = vectors[reference]
+    # Use original test correctness, independent of the single-head retest.
+    reference = (trials.epoch.eq(trials.epoch.max()) & trials.correct.eq(1)).to_numpy()
+    fit = maps[reference].mean(axis=1)  # One 100-value vector per correct trial.
     if len(fit) < 2 or np.all(fit == fit[0]):
-        raise ValueError('Need two distinct heatmaps in the reference epoch.')
+        raise ValueError('Need at least two distinct correct-trial mean maps in the reference epoch.')
     model = KMeans(n_clusters=2, random_state=42, n_init=30).fit(fit)
     if np.unique(model.labels_).size != 2:
         raise ValueError('K-means returned an empty cluster. Inspect the reference heatmap ranges.')
     # Recompute means on original maps to preserve exact zeros in constant clusters.
     centers = np.stack([fit[model.labels_ == k].mean(axis=0) for k in range(2)])
     # Class 1 has the smaller total activation, class 2 the larger.
-    centers = centers[np.argsort(centers.sum(axis=1), kind='stable')]
+    order = np.argsort(centers.sum(axis=1), kind='stable')
+    centers = centers[order]
+    # Report actual K-means membership separately from downstream cosine classes.
+    trials['fit_cluster'] = pd.array([pd.NA] * len(trials), dtype='Int64')
+    trials.loc[reference, 'fit_cluster'] = np.argsort(order)[model.labels_] + 1
     distances = cdist(vectors, centers, metric='euclidean')
     frames['cluster'] = distances.argmin(axis=1) + 1
     frames['dist1'], frames['dist2'] = distances.T
@@ -385,7 +392,7 @@ def main():
     if args.heatmap_source == 'spatial-mean':
         source_root /= 'retest_spatial_mean'
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= 'minmax_cosine'
+    base /= Path('minmax_cosine') / 'correct_trial_means'
     if args.map_key == 'signed':
         base /= 'signed'
     joint = len(epochs) == 2
@@ -417,6 +424,11 @@ def main():
         frames.rename(columns={'relu_sum': 'signed_sum'}, inplace=True)
     base.mkdir(parents=True, exist_ok=True)
     save_centers(centers, base)
+    members = trials.loc[trials.fit_cluster.notna(),
+                         ['epoch', 'fold', 'actor', 'emotion', 'condition', 'video', 'heatmap', 'fit_cluster']]
+    members.to_csv(base / 'clustering_trials.csv', index=False)
+    print(f'Epoch {epochs[-1]}: fitted {len(members)} correct trial means. '
+          f'Cluster sizes: {members.fit_cluster.value_counts().sort_index().to_dict()}')
     plots = {'normalized_difference.png': [], 'correct_trials_by_class.png': []}
     for epoch in epochs:
         out = base / f'epoch_{epoch:03d}' if joint else base
