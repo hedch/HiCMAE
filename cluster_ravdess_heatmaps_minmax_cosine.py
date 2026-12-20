@@ -1,7 +1,7 @@
 """Fit two Euclidean K-means centers on individual heatmaps from all trials at the latest selected epoch.
 
 Each of the eight maps per trial is min-max scaled and L2 normalized independently.
-Score each map by (d2 - d1) / (d1 + d2) using Euclidean distances to the fitted centers."""
+Score each map by (d2 - d1) / (d1 + d2) using Euclidean distances to min-max and L2 normalized centers."""
 import argparse
 import csv
 import json
@@ -86,6 +86,15 @@ def minmax_rows(rows):
     return np.divide(shifted, span, out=np.zeros_like(shifted), where=span > 0)
 
 
+def scoring_centers(centers):
+    """Apply the same per-map min-max and L2 scaling used for individual inputs."""
+    scaled = minmax_rows(centers.reshape(2, 100))
+    norms = np.linalg.norm(scaled, axis=1, keepdims=True)
+    if np.any(norms == 0):
+        raise ValueError('Cannot normalize a spatially constant cluster center for scoring.')
+    return (scaled / norms).reshape(centers.shape)
+
+
 def cluster_and_score(trials, maps):
     vectors = maps.reshape(-1, 100)
     frames = trials.loc[trials.index.repeat(8)].reset_index(drop=True)
@@ -115,11 +124,11 @@ def cluster_and_score(trials, maps):
     frames['fit_cluster'] = pd.array([pd.NA] * len(frames), dtype='Int64')
     assigned = np.argsort(order)[labels]
     frames.loc[reference, 'fit_cluster'] = assigned + 1
-    # Score every epoch in the fitting space, using unmodified K-means centroids.
-    d1, d2 = (np.linalg.norm(normalized - center, axis=1) for center in centers)
+    # Scoring uses normalized copies. Fit diagnostics retain the original centroids.
+    d1, d2 = (np.linalg.norm(normalized - center, axis=1) for center in scoring_centers(centers))
     frames['dist1'], frames['dist2'] = d1, d2
     frames['fit_distance'] = np.nan
-    frames.loc[reference, 'fit_distance'] = np.where(assigned == 0, d1[reference], d2[reference])
+    frames.loc[reference, 'fit_distance'] = np.linalg.norm(fit - centers[assigned], axis=1)
     frames['cluster'] = pd.array(np.select([d1 < d2, d2 < d1], [1, 2], default=np.nan), dtype='Int64')
     # Positive means closer to center 1. Average scores only after normalizing each map.
     frames['norm_diff'] = np.divide(d2 - d1, d1 + d2,
@@ -133,6 +142,7 @@ def cluster_and_score(trials, maps):
 
 def save_centers(centers, out):
     np.save(out / 'centers.npy', centers)
+    np.save(out / 'centers_for_scoring.npy', scoring_centers(centers))
     # Same pixel-center convention and cubic interpolation as the overlay script.
     axis = (np.arange(160) - 7.5) / 16
     grid = np.asarray(np.meshgrid(axis, axis, indexing='ij'))
@@ -395,7 +405,7 @@ def main():
     if args.heatmap_source == 'spatial-mean':
         source_root /= 'retest_spatial_mean'
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= Path('minmax_euclidean') / 'all_tubelets_euclidean'
+    base /= Path('minmax_euclidean') / 'all_tubelets_normalized_centers'
     if args.map_key == 'signed':
         base /= 'signed'
     joint = len(epochs) == 2
