@@ -1,4 +1,4 @@
-"""Fit two shared spherical K-means centers on trial means from two epochs.
+"""Fit two shared Euclidean K-means centers on trial means from two epochs.
 
 After ReLU, cluster the mean of eight individually min-max scaled frames.
 For scoring, min-max scale the mean of the eight unscaled ReLU frames and
@@ -17,6 +17,7 @@ import pandas as pd
 from PIL import Image
 from scipy.ndimage import map_coordinates
 from scipy.stats import ttest_rel
+from sklearn.cluster import KMeans
 
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 
@@ -95,37 +96,6 @@ def scoring_centers(centers):
     return scaled.reshape(centers.shape)
 
 
-def spherical_kmeans(x, n_init=30, max_iter=300):
-    """Two cosine clusters for nonnegative unit vectors. Keep the best converged start."""
-    if len(x) < 2 or np.allclose(x, x[0], rtol=0, atol=1e-12):
-        raise ValueError('Need two distinct nonconstant normalized heatmaps.')
-    rng = np.random.default_rng(42)
-    best_score, best = -np.inf, None
-    for _ in range(n_init):
-        first = x[rng.integers(len(x))]
-        # For unit vectors, half the squared chord length equals cosine distance.
-        weights = np.square(x - first).sum(axis=1)
-        second = x[rng.choice(len(x), p=weights / weights.sum())]
-        centers = np.stack([first, second])
-        previous = None
-        for _ in range(max_iter):
-            similarity = x @ centers.T
-            labels = similarity.argmax(axis=1)
-            if labels.min() == labels.max():
-                break
-            if np.array_equal(labels, previous):
-                score = similarity.max(axis=1).sum()
-                if score > best_score:
-                    best_score, best = score, (centers, labels)
-                break
-            previous = labels
-            sums = np.stack([x[labels == k].sum(axis=0) for k in range(2)])
-            centers = sums / np.linalg.norm(sums, axis=1, keepdims=True)
-    if best is None:
-        raise ValueError('No stable two-cluster solution. Check variation in individual heatmaps.')
-    return best
-
-
 def cluster_and_score(trials, vectors):
     """Pool both epochs for fitting, keeping similarity preprocessing separate."""
     if vectors.shape != (len(trials), 2, 100) or trials.epoch.nunique() != 2:
@@ -139,19 +109,22 @@ def cluster_and_score(trials, vectors):
               f'{group.valid_score_map.sum()} usable for scoring out of {len(group)} trials.')
         if not group.valid_map.any():
             raise ValueError(f'No spatially varying clustering maps for epoch {epoch}.')
-    # Unit length makes dot products cosine similarities without a second min-max step.
+    # Do not normalize again after averaging for K-means.
     fit = fit_means[valid]
-    fit /= np.linalg.norm(fit, axis=1, keepdims=True)
-    centers, labels = spherical_kmeans(fit)
+    if np.allclose(fit, fit[0], rtol=0, atol=1e-12):
+        raise ValueError('Need at least two distinct normalized trial means.')
+    labels = KMeans(n_clusters=2, n_init=30, max_iter=300, random_state=42).fit_predict(fit)
+    if np.unique(labels).size != 2:
+        raise ValueError('Euclidean K-means returned an empty cluster.')
     # Preserve center numbering by increasing mean activation before scaling.
     activation = means[valid].sum(axis=1)
     order = np.argsort([activation[labels == k].mean() for k in range(2)], kind='stable')
-    centers = centers[order]
+    centers = np.stack([fit[labels == k].mean(axis=0) for k in order])
     assigned = np.argsort(order)[labels]
     trials['fit_cluster'] = pd.array([pd.NA] * len(trials), dtype='Int64')
     trials.loc[valid, 'fit_cluster'] = assigned + 1
     trials['fit_distance'] = np.nan
-    trials.loc[valid, 'fit_distance'] = 1 - np.einsum('ij,ij->i', fit, centers[assigned]).clip(0, 1)
+    trials.loc[valid, 'fit_distance'] = np.linalg.norm(fit - centers[assigned], axis=1)
 
     # K-means membership uses raw centroids. Similarity uses min-max scaled copies.
     normalized = minmax_rows(means)
