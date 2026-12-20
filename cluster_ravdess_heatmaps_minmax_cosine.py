@@ -1,7 +1,8 @@
 """Fit two shared Euclidean K-means centers on trial means from two epochs.
 
-Apply ReLU before temporal averaging. Min-max scale each trial mean and each
-fitted center independently, then score each trial by (d2 - d1) / (d1 + d2).
+After ReLU, cluster the mean of eight individually min-max scaled frames.
+For scoring, min-max scale the mean of the eight unscaled ReLU frames and
+each center separately, then calculate (d2 - d1) / (d1 + d2).
 """
 import argparse
 import csv
@@ -21,10 +22,14 @@ from sklearn.cluster import KMeans
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 
 
-def trial_mean(signed):
+def trial_vectors(signed):
     if signed.shape != (8, 10, 10) or not np.isfinite(signed).all():
         raise ValueError('Expected a finite 8 x 10 x 10 signed array')
-    return np.maximum(signed.astype(np.float64), 0).mean(axis=0).reshape(100)
+    frames = np.maximum(signed.astype(np.float64), 0).reshape(8, 100)
+    # Constant frames contribute zeros to the eight-frame clustering average.
+    fit_mean = minmax_rows(frames).mean(axis=0)
+    raw_mean = frames.mean(axis=0)
+    return np.stack([fit_mean, raw_mean])
 
 
 def read_trials(root, epoch, config):
@@ -47,7 +52,7 @@ def read_trials(root, epoch, config):
                 for row in csv.DictReader(handle):
                     path = folder / row['heatmap']
                     with np.load(path, allow_pickle=False) as archive:
-                        mean_map = trial_mean(archive['signed'])
+                        pair = trial_vectors(archive['signed'])
                     label = int(row['label'])
                     if label not in range(len(emotions)):
                         raise ValueError(f'Invalid emotion label in {index}')
@@ -66,7 +71,7 @@ def read_trials(root, epoch, config):
                                         prediction=prediction, correct=int(prediction == label),
                                         correctness='Correct' if prediction == label else 'Incorrect',
                                         retest_prediction=retest, retest_correct=int(retest == label)))
-                    vectors.append(mean_map)
+                    vectors.append(pair)
     trials = pd.DataFrame(records)
     expected = pd.MultiIndex.from_product([range(1, 25), emotions, CONDITIONS.values()])
     counts = trials.groupby(['actor', 'emotion', 'condition']).size()
@@ -91,19 +96,21 @@ def scoring_centers(centers):
     return scaled.reshape(centers.shape)
 
 
-def cluster_and_score(trials, means):
-    """Fit both epochs together and reuse the same trial vectors for scoring."""
-    if means.shape != (len(trials), 100) or trials.epoch.nunique() != 2:
-        raise ValueError('Expected one 10 x 10 trial mean per record across two epochs.')
-    normalized = minmax_rows(means)
-    valid = np.ptp(means, axis=1) > 0
+def cluster_and_score(trials, vectors):
+    """Pool both epochs for fitting, keeping similarity preprocessing separate."""
+    if vectors.shape != (len(trials), 2, 100) or trials.epoch.nunique() != 2:
+        raise ValueError('Expected a fit and a scoring vector per trial across two epochs.')
+    fit_means, means = vectors[:, 0], vectors[:, 1]
+    valid = np.ptp(fit_means, axis=1) > 0
     trials['valid_map'] = valid
+    trials['valid_score_map'] = np.ptp(means, axis=1) > 0
     for epoch, group in trials.groupby('epoch'):
-        print(f'Epoch {epoch}: {group.valid_map.sum()} usable trial means, '
-              f'{(~group.valid_map).sum()} constant maps excluded.')
+        print(f'Epoch {epoch}: {group.valid_map.sum()} usable for clustering, '
+              f'{group.valid_score_map.sum()} usable for scoring out of {len(group)} trials.')
         if not group.valid_map.any():
-            raise ValueError(f'No spatially varying trial means for epoch {epoch}.')
-    fit = normalized[valid]
+            raise ValueError(f'No spatially varying clustering maps for epoch {epoch}.')
+    # Do not normalize again after averaging for K-means.
+    fit = fit_means[valid]
     if np.allclose(fit, fit[0], rtol=0, atol=1e-12):
         raise ValueError('Need at least two distinct normalized trial means.')
     labels = KMeans(n_clusters=2, n_init=30, max_iter=300, random_state=42).fit_predict(fit)
@@ -120,7 +127,8 @@ def cluster_and_score(trials, means):
     trials.loc[valid, 'fit_distance'] = np.linalg.norm(fit - centers[assigned], axis=1)
 
     # K-means membership uses raw centroids. Similarity uses min-max scaled copies.
-    normalized[~valid] = np.nan
+    normalized = minmax_rows(means)
+    normalized[~trials.valid_score_map.to_numpy()] = np.nan
     d1, d2 = (np.linalg.norm(normalized - center, axis=1) for center in scoring_centers(centers))
     trials['dist1'], trials['dist2'] = d1, d2
     trials['norm_diff'] = np.divide(d2 - d1, d1 + d2, out=np.full(len(trials), np.nan),
@@ -330,7 +338,7 @@ def main():
     if args.heatmap_source == 'spatial-mean':
         source_root /= 'retest_spatial_mean'
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= Path('minmax_euclidean') / 'pooled_trial_means' / f'joint_{epochs[0]:03d}_{epochs[1]:03d}'
+    base /= Path('minmax_euclidean') / 'pooled_frame_minmax_means' / f'joint_{epochs[0]:03d}_{epochs[1]:03d}'
     if args.from_trials:
         tables = []
         for epoch in epochs:
