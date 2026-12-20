@@ -1,6 +1,6 @@
 """Apply ReLU to each of eight maps before both analyses.
 Cluster the mean of individually min-max scaled frames at the second supplied epoch only.
-Score the min-max scaled mean of rectified frames against min-max scaled centers.
+Score that same frame-normalized trial mean against min-max scaled centers at both epochs.
 """
 import argparse
 import csv
@@ -26,6 +26,7 @@ def trial_vectors(signed):
     frames = np.maximum(signed.astype(np.float64), 0).reshape(8, 100)
     # Constant frames contribute zeros to the eight-frame clustering average.
     fit_mean = minmax_rows(frames).mean(axis=0)
+    # Only used to preserve the original cluster numbering by activation.
     raw_mean = frames.mean(axis=0)
     return np.stack([fit_mean, raw_mean])
 
@@ -128,7 +129,7 @@ def spherical_kmeans(x, n_init=30, max_iter=300):
 def cluster_and_score(trials, vectors, reference_epoch, clustering='euclidean', similarity='cosine'):
     """Fit on reference_epoch only, then score both epochs using those same centers."""
     if vectors.shape != (len(trials), 2, 100) or trials.epoch.nunique() != 2:
-        raise ValueError('Expected a fit and a scoring vector per trial across two epochs.')
+        raise ValueError('Expected a normalized and a raw mean vector per trial across two epochs.')
     fit_means, means = vectors[:, 0], vectors[:, 1]
     valid = np.ptp(fit_means, axis=1) > 0
     trials['valid_map'] = valid
@@ -136,7 +137,7 @@ def cluster_and_score(trials, vectors, reference_epoch, clustering='euclidean', 
     if valid.sum() < 2:
         raise ValueError(f'Need two usable trial maps at reference epoch {reference_epoch}.')
     trials['used_for_fit'] = valid
-    trials['valid_score_map'] = np.ptp(means, axis=1) > 0
+    trials['valid_score_map'] = trials['valid_map']
     for epoch, group in trials.groupby('epoch'):
         print(f'Epoch {epoch}: {group.used_for_fit.sum()} used for clustering, '
               f'{group.valid_score_map.sum()} usable for scoring out of {len(group)} trials.')
@@ -166,7 +167,7 @@ def cluster_and_score(trials, vectors, reference_epoch, clustering='euclidean', 
         fit_dist = np.linalg.norm(fit - centers[assigned], axis=1)
     trials.loc[valid, 'fit_distance'] = fit_dist
 
-    normalized = minmax_rows(means)
+    normalized = fit_means.copy()  # No second min-max scaling after averaging.
     normalized[~trials.valid_score_map.to_numpy()] = np.nan
     references = scoring_centers(centers)
     if similarity == 'cosine':
@@ -407,7 +408,7 @@ def main():
     if args.heatmap_source == 'spatial-mean':
         source_root /= 'retest_spatial_mean'
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= Path('relu_first_trial_means') / f'cluster_{args.clustering}_similarity_{args.similarity}' / f'epochs_{epochs[0]:03d}_{epochs[1]:03d}_fit_{epochs[1]:03d}'
+    base /= Path('relu_frame_minmax_then_mean') / f'cluster_{args.clustering}_similarity_{args.similarity}' / f'epochs_{epochs[0]:03d}_{epochs[1]:03d}_fit_{epochs[1]:03d}'
     if args.from_trials:
         tables = []
         for epoch in epochs:
