@@ -180,18 +180,15 @@ def summarize(trials, emotions, out):
             t, p = ttest_rel(paired[left], paired[right]) if delta.nunique() > 1 else (np.nan, np.nan)
             rows.append(dict(epoch=trials.epoch.iloc[0], emotion=emotion, first=left, second=right,
                              mean_difference=delta.mean(), n=len(delta), df=max(0, len(delta)-1), t=t, p_raw=p))
-        # Holm correction over the three planned contrasts per emotion.
-        bound = 0.
-        for rank, row in enumerate(sorted(rows, key=lambda r: np.nan_to_num(r['p_raw'], nan=1.))):
+        # Bonferroni correction over the three planned contrasts per emotion.
+        for row in rows:
             p = row['p_raw']
-            if np.isfinite(p):
-                bound = max(bound, min(1., (3-rank)*p))
-            row['p_holm'] = bound if np.isfinite(p) else np.nan
+            row['p_bonferroni'] = min(1., len(rows) * p) if np.isfinite(p) else np.nan
         tests.extend(rows)
         cell = stats[stats.emotion == emotion]
         y = max(0, (cell['mean'] + cell['sem']).max())
         for row in rows:
-            p = row['p_holm']
+            p = row['p_bonferroni']
             stars = '*' * sum(p < threshold for threshold in (.05, .01, .001))
             if stars:
                 y += step
@@ -204,7 +201,7 @@ def summarize(trials, emotions, out):
     ax.axhline(0, color='#394655', linewidth=.9)
     ax.set_xticks(x)
     ax.set_xticklabels([e.capitalize() for e in emotions])
-    ax.set(xlabel='Emotion\nPaired tests, Holm adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized cosine difference (cos₁ − cos₂) / (|cos₁| + |cos₂|)',
+    ax.set(xlabel='Emotion\nPaired tests, Bonferroni adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized cosine difference (cos₁ − cos₂) / (|cos₁| + |cos₂|)',
            title=f"Epoch {trials.epoch.iloc[0]} · Mean ± SEM across contributing actors")
     ax.legend(ncol=3, loc='upper left', bbox_to_anchor=(1, 1))
     fig.tight_layout()

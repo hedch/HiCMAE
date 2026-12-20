@@ -143,15 +143,12 @@ def final_plot(final, emotions, epochs, out, prefix='final'):
                 t, p = ttest_rel(wide[a], wide[b])
             family.append(dict(emotion=emotion, left=a, right=b, n=len(wide), df=len(wide)-1,
                                mean_diff_pp=diff.mean(), t=t, p_raw=p))
-        running = 0.
-        for rank, row in enumerate(sorted(family, key=lambda r: np.nan_to_num(r['p_raw'], nan=2.))):
+        for row in family:
             p = row['p_raw']
-            if np.isfinite(p):
-                running = max(running, min(1., (3-rank)*p))
-            row['p_holm'] = running if np.isfinite(p) else np.nan
+            row['p_bonferroni'] = min(1., len(family) * p) if np.isfinite(p) else np.nan
         height = (wide.mean() + wide.std(ddof=1)).max() + 4
         for row in family:
-            p = row['p_holm']
+            p = row['p_bonferroni']
             stars = '***' if p < .001 else '**' if p < .01 else '*' if p < .05 else ''
             row['stars'] = stars
             if stars:
@@ -166,7 +163,7 @@ def final_plot(final, emotions, epochs, out, prefix='final'):
     ax.set(ylabel='Test accuracy (%)', title=f'Epoch {epochs} · mean ± SD across 24 actors')
     ax.set_ylim(top=max(105, ax.get_ylim()[1]+5))
     ax.legend(loc='center left', bbox_to_anchor=(1, .5))
-    fig.text(.5, .02, 'Paired two-sided t-tests, Holm correction within emotion     * p < .05     ** p < .01     *** p < .001', ha='center')
+    fig.text(.5, .02, 'Paired two-sided t-tests, Bonferroni correction within emotion     * p < .05     ** p < .01     *** p < .001', ha='center')
     fig.tight_layout(rect=(0, .055, 1, 1))
     fig.savefig(out / f'{prefix}_emotion_accuracy.png', dpi=180)
     plt.close(fig)

@@ -185,18 +185,15 @@ def summarize(trials, emotions, out):
             t, p = ttest_rel(paired[left], paired[right]) if delta.nunique() > 1 else (np.nan, np.nan)
             rows.append(dict(epoch=trials.epoch.iloc[0], emotion=emotion, first=left, second=right,
                              mean_difference=delta.mean(), n=len(delta), df=max(0, len(delta)-1), t=t, p_raw=p))
-        # Holm correction over the three planned contrasts per emotion.
-        bound = 0.
-        for rank, row in enumerate(sorted(rows, key=lambda r: np.nan_to_num(r['p_raw'], nan=1.))):
+        # Bonferroni correction over the three planned contrasts per emotion.
+        for row in rows:
             p = row['p_raw']
-            if np.isfinite(p):
-                bound = max(bound, min(1., (3-rank)*p))
-            row['p_holm'] = bound if np.isfinite(p) else np.nan
+            row['p_bonferroni'] = min(1., len(rows) * p) if np.isfinite(p) else np.nan
         tests.extend(rows)
         cell = stats[stats.emotion == emotion]
         y = max(0, (cell['mean'] + cell['sem']).max())
         for row in rows:
-            p = row['p_holm']
+            p = row['p_bonferroni']
             stars = '*' * sum(p < threshold for threshold in (.05, .01, .001))
             if stars:
                 y += step
@@ -209,7 +206,7 @@ def summarize(trials, emotions, out):
     ax.axhline(0, color='#394655', linewidth=.9)
     ax.set_xticks(x)
     ax.set_xticklabels([e.capitalize() for e in emotions])
-    ax.set(xlabel='Emotion\nPaired tests, Holm adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized cosine difference (cos₁ − cos₂) / (cos₁ + cos₂)',
+    ax.set(xlabel='Emotion\nPaired tests, Bonferroni adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel='Normalized cosine difference (cos₁ − cos₂) / (cos₁ + cos₂)',
            title=f"Epoch {trials.epoch.iloc[0]} · Mean ± SEM across contributing actors")
     ax.legend(ncol=3, loc='upper left', bbox_to_anchor=(1, 1))
     fig.tight_layout()
@@ -232,14 +229,11 @@ def summarize_correctness(trials, emotions, out):
 
 
 def adjust_panel(panel):
-    """Holm-adjust planned paired tests within one panel and mark significance."""
-    bound = 0.
-    for rank, row in enumerate(sorted(panel, key=lambda r: np.nan_to_num(r['p_raw'], nan=1.))):
+    """Apply Bonferroni correction to planned paired tests within one panel and mark significance."""
+    for row in panel:
         p = row['p_raw']
-        if np.isfinite(p):
-            bound = max(bound, min(1., (len(panel)-rank)*p))
-        row['p_holm'] = bound if np.isfinite(p) else np.nan
-        row['stars'] = '*' * sum(row['p_holm'] < a for a in (.05, .01, .001))
+        row['p_bonferroni'] = min(1., len(panel) * p) if np.isfinite(p) else np.nan
+        row['stars'] = '*' * sum(row['p_bonferroni'] < a for a in (.05, .01, .001))
 
 
 def class_counts(trials, emotions, out):
@@ -291,7 +285,7 @@ def class_counts(trials, emotions, out):
     fig.suptitle(f"Epoch {trials.epoch.iloc[0]} · Correct trials by class · Mean ± SEM across 24 actors")
     fig.legend(*axes[0].get_legend_handles_labels(), loc='upper center', ncol=2,
                bbox_to_anchor=(.5, .96), frameon=False)
-    fig.text(.5, .015, 'Two-sided paired t-tests, Holm adjusted across emotions within each condition'
+    fig.text(.5, .015, 'Two-sided paired t-tests, Bonferroni adjusted across emotions within each condition'
              '     * p < .05     ** p < .01     *** p < .001', ha='center', fontsize=10)
     fig.tight_layout(rect=(0, .04, 1, .93))
     return fig
@@ -353,7 +347,7 @@ def compare_epochs(trials, epochs, out):
         ax.spines['right'].set_visible(False)
     axes[0].set_ylabel('Normalized cosine difference')
     fig.legend(*axes[0].get_legend_handles_labels(), loc='upper center', ncol=2, frameon=False)
-    fig.text(.5, .035, 'Actor means ± SEM     Two-sided paired t-tests, Holm adjusted within panel'
+    fig.text(.5, .035, 'Actor means ± SEM     Two-sided paired t-tests, Bonferroni adjusted within panel'
              '     * p < .05     ** p < .01     *** p < .001', ha='center', fontsize=10)
     fig.tight_layout(rect=(0, .075, 1, .91))
     fig.savefig(out / 'epoch_group_comparison.png', dpi=200)
