@@ -1,5 +1,5 @@
 """Apply ReLU to each of eight maps before both analyses.
-Cluster the mean of individually min-max scaled frames across both epochs.
+Cluster the mean of individually min-max scaled frames at the second supplied epoch only.
 Score the min-max scaled mean of rectified frames against min-max scaled centers.
 """
 import argparse
@@ -125,19 +125,21 @@ def spherical_kmeans(x, n_init=30, max_iter=300):
     return best
 
 
-def cluster_and_score(trials, vectors, clustering='euclidean', similarity='cosine'):
-    """Pool both epochs for fitting, keeping similarity preprocessing separate."""
+def cluster_and_score(trials, vectors, reference_epoch, clustering='euclidean', similarity='cosine'):
+    """Fit on reference_epoch only, then score both epochs using those same centers."""
     if vectors.shape != (len(trials), 2, 100) or trials.epoch.nunique() != 2:
         raise ValueError('Expected a fit and a scoring vector per trial across two epochs.')
     fit_means, means = vectors[:, 0], vectors[:, 1]
     valid = np.ptp(fit_means, axis=1) > 0
     trials['valid_map'] = valid
+    valid = valid & trials.epoch.eq(reference_epoch).to_numpy()
+    if valid.sum() < 2:
+        raise ValueError(f'Need two usable trial maps at reference epoch {reference_epoch}.')
+    trials['used_for_fit'] = valid
     trials['valid_score_map'] = np.ptp(means, axis=1) > 0
     for epoch, group in trials.groupby('epoch'):
-        print(f'Epoch {epoch}: {group.valid_map.sum()} usable for clustering, '
+        print(f'Epoch {epoch}: {group.used_for_fit.sum()} used for clustering, '
               f'{group.valid_score_map.sum()} usable for scoring out of {len(group)} trials.')
-        if not group.valid_map.any():
-            raise ValueError(f'No spatially varying clustering maps for epoch {epoch}.')
     # Do not normalize again after averaging for K-means.
     fit = fit_means[valid]
     if clustering == 'cosine':
@@ -385,7 +387,8 @@ def save_epoch_plots(plots):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
-    parser.add_argument('--epoch', '--epochs', nargs=2, type=int, required=True)
+    parser.add_argument('--epoch', '--epochs', nargs=2, type=int, required=True,
+                        help='Score both epochs and fit centers only on the second number supplied.')
     parser.add_argument('--map-key', choices=('positive',), default='positive',
                         help='Apply ReLU to each frame before both analyses.')
     methods = ('euclidean', 'cosine')
@@ -397,14 +400,14 @@ def main():
                         help='Refresh normalized difference and class-count plots from existing joint trial CSVs.')
     args = parser.parse_args()
     config = json.loads((args.run_dir / 'experiment.json').read_text(encoding='utf-8'))
-    epochs = sorted(args.epoch)
-    if epochs[0] == epochs[1] or not 1 <= epochs[0] <= epochs[-1] <= config['epochs']:
+    epochs = args.epoch
+    if epochs[0] == epochs[1] or not all(1 <= e <= config['epochs'] for e in epochs):
         parser.error(f"Choose two distinct epochs from 1 to {config['epochs']}.")
     source_root = args.run_dir
     if args.heatmap_source == 'spatial-mean':
         source_root /= 'retest_spatial_mean'
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= Path('relu_first_trial_means') / f'cluster_{args.clustering}_similarity_{args.similarity}' / f'joint_{epochs[0]:03d}_{epochs[1]:03d}'
+    base /= Path('relu_first_trial_means') / f'cluster_{args.clustering}_similarity_{args.similarity}' / f'epochs_{epochs[0]:03d}_{epochs[1]:03d}_fit_{epochs[1]:03d}'
     if args.from_trials:
         tables = []
         for epoch in epochs:
@@ -424,14 +427,14 @@ def main():
         return
     tables, arrays = zip(*(read_trials(source_root, e, config) for e in epochs))
     trials = pd.concat(tables, ignore_index=True)
-    centers = cluster_and_score(trials, np.concatenate(arrays, axis=0), args.clustering, args.similarity)
+    centers = cluster_and_score(trials, np.concatenate(arrays, axis=0), epochs[1], args.clustering, args.similarity)
     d = trials.norm_diff
     trials['center_class'] = pd.array(np.select([d > 0, d < 0], [1, 2], default=np.nan), dtype='Int64')
     base.mkdir(parents=True, exist_ok=True)
     save_centers(centers, base)
-    members = trials.loc[trials.valid_map]
+    members = trials.loc[trials.used_for_fit]
     members.to_csv(base / 'clustering_trials.csv', index=False, na_rep='NA')
-    print('Pooled cluster sizes:', members.fit_cluster.value_counts().sort_index().to_dict())
+    print(f'Cluster sizes fitted at epoch {epochs[1]}:', members.fit_cluster.value_counts().sort_index().to_dict())
     plots = {'normalized_difference.png': [], 'correct_trials_by_class.png': []}
     for epoch in epochs:
         out = base / f'epoch_{epoch:03d}'
