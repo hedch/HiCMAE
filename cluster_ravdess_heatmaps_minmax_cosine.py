@@ -1,4 +1,4 @@
-"""Fit two spherical K-means centers on correct test trials at the latest selected epoch.
+"""Fit two spherical K-means centers on correct single-head retest trials at the latest selected epoch.
 
 Each eligible trial contributes one min-max scaled, unit-length mean of eight preprocessed maps.
 All trials retain their original frame-wise min-max cosine scoring for analysis."""
@@ -88,7 +88,7 @@ def minmax_rows(rows):
 def spherical_kmeans(x, n_init=30, max_iter=300):
     """Two cosine clusters for nonnegative unit vectors. Keep the best converged start."""
     if len(x) < 2 or np.allclose(x, x[0], rtol=0, atol=1e-12):
-        raise ValueError('Need two distinct nonconstant normalized correct-trial maps.')
+        raise ValueError('Need two distinct nonconstant normalized retest-correct trial maps.')
     rng = np.random.default_rng(42)
     best_score, best = -np.inf, None
     for _ in range(n_init):
@@ -121,12 +121,12 @@ def cluster_and_score(trials, maps):
     frames = trials.loc[trials.index.repeat(8)].reset_index(drop=True)
     frames['tubelet'] = np.tile(np.arange(1, 9), len(trials))
     frames['relu_sum'] = vectors.sum(axis=1)
-    # Use original test correctness, independent of the single-head retest.
-    reference = (trials.epoch.eq(trials.epoch.max()) & trials.correct.eq(1)).to_numpy()
+    # Fit only trials correctly classified by the single-head model that produced the maps.
+    reference = (trials.epoch.eq(trials.epoch.max()) & trials.retest_correct.eq(1)).to_numpy()
     means = maps.mean(axis=1)
     # Constant maps become zero after min-max scaling and have no cosine direction.
     valid = np.ptp(means, axis=1) > 0
-    print('Constant correct-trial means excluded:', int((reference & ~valid).sum()))
+    print('Constant retest-correct trial means excluded:', int((reference & ~valid).sum()))
     reference &= valid
     fit = minmax_rows(means[reference])
     fit /= np.linalg.norm(fit, axis=1, keepdims=True)
@@ -423,7 +423,7 @@ def main():
     if args.heatmap_source == 'spatial-mean':
         source_root /= 'retest_spatial_mean'
     base = source_root / 'analysis' / 'all_heatmap_clusters'
-    base /= Path('minmax_cosine') / 'correct_trial_means_spherical'
+    base /= Path('minmax_cosine') / 'retest_correct_trial_means_spherical'
     if args.map_key == 'signed':
         base /= 'signed'
     joint = len(epochs) == 2
@@ -456,9 +456,10 @@ def main():
     base.mkdir(parents=True, exist_ok=True)
     save_centers(centers, base)
     members = trials.loc[trials.fit_cluster.notna(),
-                         ['epoch', 'fold', 'actor', 'emotion', 'condition', 'video', 'heatmap', 'fit_cluster', 'fit_cosine']]
+                         ['epoch', 'fold', 'actor', 'emotion', 'condition', 'video', 'heatmap',
+                          'correct', 'retest_correct', 'fit_cluster', 'fit_cosine']]
     members.to_csv(base / 'clustering_trials.csv', index=False)
-    print(f'Epoch {epochs[-1]}: fitted {len(members)} correct trial means. '
+    print(f'Epoch {epochs[-1]}: fitted {len(members)} correct single-head retest trial means. '
           f'Cluster sizes: {members.fit_cluster.value_counts().sort_index().to_dict()}')
     plots = {'normalized_difference.png': [], 'correct_trials_by_class.png': []}
     for epoch in epochs:
