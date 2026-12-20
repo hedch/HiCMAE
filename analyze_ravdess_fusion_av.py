@@ -97,30 +97,30 @@ def plot_accuracy(history, observations, epochs, out):
         offset = (j - 1.5) * .075 if epochs > 1 else 0
         line, = ax.plot(x + offset, y, marker='o', ms=3, label=name)
         valid = np.isfinite(sd)
-        if valid.any():
+        if name != 'Train' and valid.any():
             ax.errorbar(x[valid] + offset, y[valid], yerr=sd[valid], fmt='none',
                         color=line.get_color(), capsize=2, lw=1, alpha=.7)
     results = pd.DataFrame(summary)
     results.to_csv(out / 'accuracy_by_epoch.csv', index=False)
-    missing = results.loc[results['count'] == 0, 'condition'].unique()
+    missing = results.loc[(results['count'] == 0) & (results.condition != 'Train'), 'condition'].unique()
     if len(missing):
         note = 'Only aggregate means available for some or all epochs of ' + ', '.join(missing) + '. No SD shown there.'
         print(note)
         fig.text(.5, .015, note, ha='center', fontsize=9)
-    ax.set(xlabel='Epoch', ylabel='Accuracy (%)', title='Training and held-out testing · mean ± SD across 24 actors')
+    ax.set(xlabel='Epoch', ylabel='Accuracy (%)', title='Training and held-out testing · test error bars show SD across 24 actors')
     ax.legend(ncol=4)
     fig.tight_layout(rect=(0, .055 if len(missing) else 0, 1, 1))
     fig.savefig(out / 'accuracy_by_epoch.png', dpi=180)
     plt.close(fig)
 
 
-def final_plot(final, emotions, epochs, out):
+def final_plot(final, emotions, epochs, out, prefix='final'):
     from scipy.stats import ttest_rel
-    final.to_csv(out / 'final_accuracy_by_actor.csv', index=False)
+    final.to_csv(out / f'{prefix}_accuracy_by_actor.csv', index=False)
     final.groupby(['fold', 'emotion', 'condition'], sort=False).accuracy_pct.mean().reset_index().to_csv(
-        out / 'final_accuracy_by_fold.csv', index=False)
+        out / f'{prefix}_accuracy_by_fold.csv', index=False)
     stats = summarize(final, ['emotion', 'condition'], 'accuracy_pct')
-    stats.to_csv(out / 'final_emotion_accuracy.csv', index=False)
+    stats.to_csv(out / f'{prefix}_emotion_accuracy.csv', index=False)
     fig, ax = plt.subplots(figsize=(13, 7))
     x = np.arange(len(emotions))
     centers = {}
@@ -160,7 +160,7 @@ def final_plot(final, emotions, epochs, out):
                 ax.text((l+r)/2, height, stars, ha='center', va='bottom', fontsize=13)
                 height += 8
         tests.extend(family)
-    pd.DataFrame(tests).to_csv(out / 'final_emotion_paired_tests.csv', index=False)
+    pd.DataFrame(tests).to_csv(out / f'{prefix}_emotion_paired_tests.csv', index=False)
     ax.set_xticks(x)
     ax.set_xticklabels(emotions)
     ax.set(ylabel='Test accuracy (%)', title=f'Epoch {epochs} · mean ± SD across 24 actors')
@@ -168,7 +168,7 @@ def final_plot(final, emotions, epochs, out):
     ax.legend(loc='center left', bbox_to_anchor=(1, .5))
     fig.text(.5, .02, 'Paired two-sided t-tests, Holm correction within emotion     * p < .05     ** p < .01     *** p < .001', ha='center')
     fig.tight_layout(rect=(0, .055, 1, 1))
-    fig.savefig(out / 'final_emotion_accuracy.png', dpi=180)
+    fig.savefig(out / f'{prefix}_emotion_accuracy.png', dpi=180)
     plt.close(fig)
     return stats
 
