@@ -219,24 +219,20 @@ def save_centers(centers, out):
     pd.DataFrame(diagnostics).to_csv(out / 'center_diagnostics.csv', index=False)
 
 
-def summarize(trials, emotions, out, metric):
-    trials.to_csv(out / 'trials.csv', index=False, na_rep='NA')
+def export_stats(trials, emotions, out, retest_only):
+    # Keep the all-trial exports intact. Mask scores only for the figure and its tests.
+    prefix = 'retest_correct_' if retest_only else ''
+    if retest_only:
+        trials = trials.assign(norm_diff=trials.norm_diff.where(trials.retest_correct.eq(1)))
+    else:
+        trials.to_csv(out / 'trials.csv', index=False, na_rep='NA')
     actors = (trials.groupby(['actor', 'emotion', 'condition']).norm_diff
               .agg(actor_mean='mean', valid_trials='count').reset_index())
-    actors.to_csv(out / 'actor_means.csv', index=False, na_rep='NA')
+    actors.to_csv(out / f'{prefix}actor_means.csv', index=False, na_rep='NA')
     stats = (actors.groupby(['emotion', 'condition']).actor_mean
              .agg(mean='mean', sd='std', sem='sem', n_actors='count').reset_index())
-    stats.to_csv(out / 'summary.csv', index=False, na_rep='NA')
-    fig, ax = plt.subplots(figsize=(14, 7))
-    x = np.arange(len(emotions))
-    for offset, condition, color in zip([-1, 0, 1], CONDITIONS.values(), ['#009E73', '#D55E00', '#0072B2']):
-        table = stats[stats.condition == condition].set_index('emotion').loc[emotions]
-        ax.bar(x + offset * .25, table['mean'], width=.25, yerr=table["sem"].fillna(0),
-               capsize=4, label=condition, color=color)
+    stats.to_csv(out / f'{prefix}summary.csv', index=False, na_rep='NA')
     tests = []
-    low = min(0, (stats['mean'] - stats['sem']).min())
-    high = max(0, (stats['mean'] + stats['sem']).max())
-    step = max(high - low, .01) * .11
     conditions = list(CONDITIONS.values())
     for i, emotion in enumerate(emotions):
         wide = actors[actors.emotion == emotion].pivot(index='actor', columns='condition', values='actor_mean')
@@ -253,8 +249,28 @@ def summarize(trials, emotions, out, metric):
             p = row['p_raw']
             row['p_bonferroni'] = min(1., len(rows) * p) if np.isfinite(p) else np.nan
         tests.extend(rows)
+    pd.DataFrame(tests).to_csv(out / f'{prefix}paired_tests.csv', index=False, na_rep='NA')
+    return stats, tests
+
+
+def summarize(trials, emotions, out, metric, *, retest_only=False):
+    if not retest_only:
+        export_stats(trials, emotions, out, False)
+    stats, tests = export_stats(trials, emotions, out, True)
+    fig, ax = plt.subplots(figsize=(14, 7))
+    x = np.arange(len(emotions))
+    for offset, condition, color in zip([-1, 0, 1], CONDITIONS.values(), ['#009E73', '#D55E00', '#0072B2']):
+        table = stats[stats.condition == condition].set_index('emotion').loc[emotions]
+        ax.bar(x + offset * .25, table['mean'], width=.25, yerr=table["sem"].fillna(0),
+               capsize=4, label=condition, color=color)
+    low = min(0, (stats['mean'] - stats['sem'].fillna(0)).min())
+    high = max(0, (stats['mean'] + stats['sem'].fillna(0)).max())
+    step = max(high - low, .01) * .11
+    conditions = list(CONDITIONS.values())
+    for i, emotion in enumerate(emotions):
+        rows = [test for test in tests if test['emotion'] == emotion]
         cell = stats[stats.emotion == emotion]
-        y = max(0, (cell['mean'] + cell['sem']).max())
+        y = max(0, (cell['mean'] + cell['sem'].fillna(0)).max())
         for row in rows:
             p = row['p_bonferroni']
             stars = '*' * sum(p < threshold for threshold in (.05, .01, .001))
@@ -263,7 +279,6 @@ def summarize(trials, emotions, out, metric):
                 l, r = [i + .25*(conditions.index(row[k])-1) for k in ('first', 'second')]
                 ax.plot([l,l,r,r], [y-step*.18,y,y,y-step*.18], color='black', lw=1)
                 ax.text((l+r)/2, y, stars, ha='center', va='bottom', fontsize=12)
-    pd.DataFrame(tests).to_csv(out / 'paired_tests.csv', index=False, na_rep='NA')
     ax.set_ylim(low-step, high+4*step)
     ax.set_xlabel('Emotion')
     ax.axhline(0, color='#394655', linewidth=.9)
@@ -271,7 +286,7 @@ def summarize(trials, emotions, out, metric):
     ax.set_xticklabels([e.capitalize() for e in emotions])
     ax.set(xlabel='Emotion\nPaired tests, Bonferroni adjusted within emotion     * p < .05     ** p < .01     *** p < .001', ylabel=('Normalized cosine difference (cos₁ − cos₂) / (cos₁ + cos₂)'
                if metric == 'cosine' else 'Normalized distance difference (d₂ − d₁) / (d₁ + d₂)'),
-           title=f"Epoch {trials.epoch.iloc[0]} · Mean ± SEM across contributing actors")
+           title=f"Epoch {trials.epoch.iloc[0]} · Correct single-head retests only · Mean ± SEM across contributing actors")
     ax.legend(ncol=3, loc='upper left', bbox_to_anchor=(1, 1))
     fig.tight_layout()
     return fig
@@ -379,7 +394,7 @@ def main():
     parser.add_argument('--heatmap-source', choices=('original', 'spatial-mean'), default='original',
                         help='Select explanation method within the original training run folder.')
     parser.add_argument('--from-trials', action='store_true',
-                        help='Refresh class-count plots from existing joint trial CSVs.')
+                        help='Refresh normalized difference and class-count plots from existing joint trial CSVs.')
     args = parser.parse_args()
     config = json.loads((args.run_dir / 'experiment.json').read_text(encoding='utf-8'))
     epochs = sorted(args.epoch)
@@ -398,11 +413,13 @@ def main():
             if table.empty or not table.epoch.eq(epoch).all():
                 raise ValueError(f'Unexpected epoch or empty data in {path}')
             tables.append(table)
-        figures = []
+        figures, differences = [], []
         for epoch, table in zip(epochs, tables):
             folder = base / f'epoch_{epoch:03d}'
+            differences.append((folder, summarize(table, config['emotions'], folder, args.similarity,
+                                                  retest_only=True)))
             figures.append((folder, class_counts(table, config['emotions'], folder)))
-        save_epoch_plots({'correct_trials_by_class.png': figures})
+        save_epoch_plots({'correct_trials_by_class.png': figures, 'normalized_difference.png': differences})
         print('Results:', base)
         return
     tables, arrays = zip(*(read_trials(source_root, e, config) for e in epochs))
