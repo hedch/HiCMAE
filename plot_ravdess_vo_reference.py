@@ -1,6 +1,6 @@
 """Plot trial heatmap similarity to correct VO retests at a fixed epoch.
 
-Example: python plot_ravdess_vo_reference.py --run-dir RESULTS --reference-epoch 50
+Example: python plot_ravdess_vo_reference.py --run-dir RESULTS --reference-epoch 50 --end-epoch 30
     --map-key relu --minmax yes --correct-only no
 
 Only saved original-source heatmaps and single_head_retest.csv files are needed.
@@ -171,7 +171,8 @@ def epoch_axis(ax, last):
 def plot(summary, emotions, args, out):
     for emotion in emotions:
         fig, ax = plt.subplots(figsize=(10, 5.5))
-        ax.axvline(args.reference_epoch, color='0.55', ls='--', lw=1)
+        if args.reference_epoch <= args.end_epoch:
+            ax.axvline(args.reference_epoch, color='0.55', ls='--', lw=1)
         for j, (name, color) in enumerate(COLORS.items()):
             g = summary[(summary.emotion == emotion) & (summary.condition == name)].sort_values('epoch')
             x, y, err = (g[k].to_numpy(dtype=float) for k in ['epoch', 'mean', args.error])
@@ -184,7 +185,7 @@ def plot(summary, emotions, args, out):
                title=f'{emotion.capitalize()} · Correct VO reference at epoch {args.reference_epoch}')
         ax.set_yticks(np.linspace(0, 1, 11))
         ax.set_ylim(0, 1)
-        epoch_axis(ax, args.reference_epoch)
+        epoch_axis(ax, args.end_epoch)
         ax.legend(ncol=3)
         ax.grid(axis='y', alpha=.2)
         query = 'Correct retests only' if args.correct_only == 'yes' else 'All retests'
@@ -197,12 +198,17 @@ def plot(summary, emotions, args, out):
         plt.close(fig)
 
 
-def plot_av_ao_difference(actor, emotions, last, args, out):
+def actor_differences(actor):
     """Normalize within actor before computing the group mean and error bars."""
     pairs = actor.pivot(index=['epoch', 'emotion', 'actor'], columns='condition',
                         values='actor_mean').reindex(columns=['AV', 'AO']).reset_index()
     total = pairs.AV + pairs.AO
     pairs['difference'] = (pairs.AV - pairs.AO) / total.where(total.abs() > 1e-12)
+    return pairs
+
+
+def plot_av_ao_difference(actor, emotions, last, args, out):
+    pairs = actor_differences(actor)
     pairs.to_csv(out / 'av_ao_difference_by_actor.csv', index=False)
     grid = pd.MultiIndex.from_product([range(1, last + 1), emotions], names=['epoch', 'emotion'])
     stats = pairs.groupby(['epoch', 'emotion']).difference.agg(
@@ -232,7 +238,6 @@ def plot_av_ao_difference(actor, emotions, last, args, out):
     fig.tight_layout(rect=(0, .05, 1, 1))
     fig.savefig(out / 'av_ao_normalized_difference.png', dpi=180)
     plt.close(fig)
-    return pairs
 
 
 def plot_regressions(pairs, trials, emotions, args, out):
@@ -302,7 +307,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
     parser.add_argument('--reference-epoch', type=int, required=True,
-                        help='Correct VO reference and final epoch to analyze, inclusive.')
+                        help='Epoch for correct VO reference maps and actor regressions.')
+    parser.add_argument('--end-epoch', type=int,
+                        help='Last epoch of the curves and time-series CSVs (default: final training epoch).')
     parser.add_argument('--map-key', choices=('signed', 'relu'), default='relu')
     parser.add_argument('--minmax', choices=('yes', 'no'), default='yes',
                         help='Scale each frame independently before averaging.')
@@ -318,8 +325,12 @@ def main():
     root = args.run_dir
     config = json.loads((root / 'experiment.json').read_text(encoding='utf-8'))
     training_end = config['epochs']  # Only this epoch stores exports directly under each fold.
-    last = args.reference_epoch
+    if args.end_epoch is None:
+        args.end_epoch = training_end
+    last = args.end_epoch
     if not 1 <= last <= training_end:
+        parser.error(f'End epoch must be between 1 and {training_end}.')
+    if not 1 <= args.reference_epoch <= training_end:
         parser.error(f'Reference epoch must be between 1 and {training_end}.')
     ref = read_index(root, args.reference_epoch, config, 'video_noise')
     bank = reference_bank(ref, args)
@@ -327,20 +338,26 @@ def main():
         parser.error('No correct VO references with nonzero norm. Check the epoch and preprocessing.')
     identity = ref.set_index('video')[['fold', 'actor', 'label']].sort_index()
     mode = 'same_video_only' if args.comparison == 'video' else 'average_maps'
-    out = (root / 'analysis' / 'vo_reference' / f'epoch_{args.reference_epoch:03d}'
+    out = (root / 'analysis' / 'vo_reference' / f'epoch_{args.reference_epoch:03d}' / f'end_{last:03d}'
            / f'{args.map_key}_minmax_{args.minmax}_correct_only_{args.correct_only}_{mode}_{args.error}')
     out.mkdir(parents=True, exist_ok=True)
     coverage = ref.groupby(KEYS).retest_correct.sum().rename('correct_vo_trials').reset_index()
     coverage['valid_references'] = [len(bank[k]) for k in coverage[KEYS].itertuples(index=False, name=None)]
     coverage.to_csv(out / 'reference_counts.csv', index=False)
     actors, missing = [], []
-    for epoch in range(1, last+1):
-        print(f'Epoch {epoch}/{last}', flush=True)
+    epochs = list(range(1, last + 1))
+    if args.reference_epoch > last:
+        epochs.append(args.reference_epoch)  # Only for the regression panels.
+    for epoch in epochs:
+        print(f'Epoch {epoch}/{last}' if epoch <= last else f'Regression epoch {epoch}', flush=True)
         results = []
         for directory, name in CONDITIONS.items():
             absent = [f for f in range(1, 7) if not index_path(root, epoch, training_end, f, directory).is_file()]
             if absent:
-                missing.append(dict(epoch=epoch, condition=name, missing_folds=','.join(map(str, absent))))
+                if epoch <= last:
+                    missing.append(dict(epoch=epoch, condition=name, missing_folds=','.join(map(str, absent))))
+                else:
+                    print(f'Missing regression data for {name} in folds {absent}')
                 continue
             data = read_index(root, epoch, config, directory)
             if not identity.equals(data.set_index('video')[['fold', 'actor', 'label']].sort_index()):
@@ -359,8 +376,12 @@ def main():
         trials = pd.concat(results, ignore_index=True)
         if epoch == args.reference_epoch:
             reference_trials = trials
+        if epoch > last:
+            continue
         trials.to_csv(out / f'trials_{epoch:03d}.csv', index=False)
     actor = pd.concat(actors, ignore_index=True)
+    reference_pairs = actor_differences(actor[actor.epoch == args.reference_epoch])
+    actor = actor[actor.epoch <= last]
     actor.to_csv(out / 'actor_means.csv', index=False)
     grid = pd.MultiIndex.from_product([range(1,last+1), CONDITIONS.values(), config['emotions']],
                                       names=['epoch','condition','emotion'])
@@ -374,8 +395,8 @@ def main():
     if missing:
         print('Missing explanation exports are left as gaps. See missing_epochs.csv.')
     plot(summary, config['emotions'], args, out)
-    pairs = plot_av_ao_difference(actor, config['emotions'], last, args, out)
-    plot_regressions(pairs, reference_trials, config['emotions'], args, out)
+    plot_av_ao_difference(actor, config['emotions'], last, args, out)
+    plot_regressions(reference_pairs, reference_trials, config['emotions'], args, out)
     print('Results:', out)
 
 
