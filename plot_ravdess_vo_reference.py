@@ -4,10 +4,10 @@ Example: python plot_ravdess_vo_reference.py --run-dir RESULTS --reference-epoch
     --map-key relu --minmax yes --correct-only no
 
 Only saved original-source heatmaps and single_head_retest.csv files are needed.
-For every selected trial, average pairwise cosines to all valid, correct VO trials
-of the same actor and emotion. Then average trials within actor and weight actors
-equally. The reference epoch can include self-comparisons unless --exclude-same-video
-is supplied, which removes matching recordings in ALL conditions and epochs.
+Compare each trial only with its exact recording's correct VO retest at the
+reference epoch. A missing or undefined match excludes the trial. Average matched
+trials within each actor and weight contributing actors equally. --correct-only
+filters the current trial independently of the mandatory correct VO reference.
 """
 import argparse
 import json
@@ -90,21 +90,20 @@ def reference_bank(index, args):
 def score(data, bank, args):
     scores, sizes, reasons = [], [], []
     for row in data.itertuples():
-        refs = bank[row.actor, row.emotion]
-        names = [name for name in refs if not args.exclude_same_video or name != row.video]
-        sizes.append(len(names))
+        reference = bank[row.actor, row.emotion].get(row.video)
+        sizes.append(int(reference is not None))
         value, reason = np.nan, ''
         if args.correct_only == 'yes' and not row.retest_correct:
             reason = 'incorrect_query'
-        elif not names:
+        elif reference is None:
             reason = 'no_eligible_reference'
         else:
             v = vector(row, args)
             if v is None:
                 reason = 'zero_norm_query'
             else:
-                # Average pairwise cosines, without re-normalizing the reference mean.
-                value = float(np.clip(np.stack([refs[n] for n in names]) @ v, -1, 1).mean())
+                # Both vectors have unit length. Preserve exact self-similarity.
+                value = 1.0 if np.array_equal(v, reference) else float(np.clip(v @ reference, -1, 1))
         scores.append(value)
         reasons.append(reason)
     result = data.drop(columns='path').copy()
@@ -132,7 +131,7 @@ def plot(summary, emotions, args, out):
         ax.legend(ncol=3)
         ax.grid(axis='y', alpha=.2)
         query = 'Correct retests only' if args.correct_only == 'yes' else 'All retests'
-        note = 'Same video excluded' if args.exclude_same_video else 'Same video included when eligible'
+        note = 'Matched by actor, emotion and recording'
         fig.text(.5, .02, f'{query}  ·  Mean ± {args.error.upper()} across contributing actors  ·  {note}',
                  ha='center', fontsize=9)
         fig.tight_layout(rect=(0, .05, 1, 1))
@@ -150,7 +149,6 @@ def main():
     parser.add_argument('--correct-only', choices=('yes', 'no'), default='no',
                         help='Filter query trials only. References always require correct VO retests.')
     parser.add_argument('--error', choices=('sd', 'sem'), default='sd')
-    parser.add_argument('--exclude-same-video', action='store_true')
     args = parser.parse_args()
     root = args.run_dir
     config = json.loads((root / 'experiment.json').read_text(encoding='utf-8'))
@@ -162,7 +160,7 @@ def main():
     if not any(bank.values()):
         parser.error('No correct VO references with nonzero norm. Check the epoch and preprocessing.')
     identity = ref.set_index('video')[['fold', 'actor', 'label']].sort_index()
-    mode = 'different_video' if args.exclude_same_video else 'all_videos'
+    mode = 'same_video_only'
     out = (root / 'analysis' / 'vo_reference' / f'epoch_{args.reference_epoch:03d}'
            / f'{args.map_key}_minmax_{args.minmax}_correct_only_{args.correct_only}_{mode}_{args.error}')
     out.mkdir(parents=True, exist_ok=True)
