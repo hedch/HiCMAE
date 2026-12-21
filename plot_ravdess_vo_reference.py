@@ -241,7 +241,7 @@ def plot_av_ao_difference(actor, emotions, last, args, out):
 
 
 def plot_regressions(pairs, trials, emotions, args, out, epoch):
-    """Regress reference-minus-selected accuracy changes on selected-epoch similarities."""
+    """Fit accuracy changes in columns 1–2 and selected-epoch condition contrasts in 3–4."""
     ref = args.reference_epoch
     data = pairs.copy()
     data['reference_epoch'] = ref
@@ -257,19 +257,17 @@ def plot_regressions(pairs, trials, emotions, args, out, epoch):
         labels[c + '_change'] = f'{c} accuracy change (pp)'
     columns = [('AV', 'AV_change', 'AV cosine similarity', COLORS['AV']),
                ('VO', 'VO_change', 'VO cosine similarity', COLORS['VO'])]
-    # Both contrast panels share a single within-condition change across epochs.
-    outcome = 'av' if args.difference_outcome == 'gap' else args.difference_outcome
-    condition = outcome.upper()
-    response = condition + '_normalized_change'
-    total = data[condition + '_ref_pct'] + data[condition + '_end_pct']
-    data[response] = data[condition + '_change'] / total.where(total > 0)
-    labels[response] = f'Normalized {condition} accuracy change'
+    # The reference contributes to similarity but never to the accuracy contrasts.
     for other, color in [('VO', '#754598'), ('AO', COLORS['AO'])]:
         xkey = f'similarity_AV_{other}'
         total = data.AV + data[other]
         data[xkey] = (data.AV - data[other]) / total.where(total.abs() > 1e-12)
+        response = f'accuracy_AV_{other}_selected'
+        av, single = data.AV_end_pct, data[other + '_end_pct']
+        data[response] = (av - single) / (av + single).where((av + single) > 0)
+        labels[response] = f'Normalized AV − {other} accuracy gap'
         columns.append((xkey, response, f'Normalized AV − {other} similarity', color))
-    prefix = f'regression_epoch_{epoch:03d}_ref_{ref:03d}_normalized_{outcome}'
+    prefix = f'regression_epoch_{epoch:03d}_ref_{ref:03d}_condition_gaps'
     data.to_csv(out / f'{prefix}_actors.csv', index=False)
     fig, axes = plt.subplots(len(emotions), len(columns), figsize=(20, 3.7 * len(emotions) + 1.4),
                              squeeze=False, sharex='col')
@@ -308,9 +306,9 @@ def plot_regressions(pairs, trials, emotions, args, out, epoch):
             ax.tick_params(labelbottom=True)
             ax.grid(alpha=.18)
             ax.set_axisbelow(True)
-    fig.suptitle(f'Epoch {epoch} heatmap similarity and accuracy change by actor',
+    fig.suptitle(f'Epoch {epoch} heatmap similarity and accuracy by actor',
                  fontsize=18, y=.99)
-    fig.text(.5, .962, f'VO reference at epoch {ref} · Columns 3–4 use {condition} accuracy (epoch {ref} − epoch {epoch}) / (epoch {ref} + epoch {epoch}) · '
+    fig.text(.5, .962, f'VO reference at epoch {ref} · Columns 1–2: accuracy change ({ref} minus {epoch}) · Columns 3–4: normalized accuracy gaps at epoch {epoch} · '
              f'Two-sided slope tests · Unadjusted p-values', ha='center')
     fig.subplots_adjust(top=.905, bottom=.035, left=.10, right=.98, hspace=.48, wspace=.29)
     fig.savefig(out / f'{prefix}.png', dpi=180, bbox_inches='tight')
@@ -336,11 +334,11 @@ def main():
     parser.add_argument('--comparison', choices=('video', 'average'), default='video',
                         help='Match recordings or compare mean maps per actor and emotion.')
     parser.add_argument('--error', choices=('sd', 'sem'), default='sd')
-    parser.add_argument('--difference-outcome', choices=('gap', 'av', 'vo', 'ao'), default='av',
-                        help='Condition for normalized accuracy change in columns 3 and 4: '
-                             '(reference - selected) / (reference + selected). Default av. '
-                             'The legacy gap option is an alias for av.')
+    parser.add_argument('--difference-outcome', choices=('gap', 'av', 'vo', 'ao'),
+                        help='Legacy option. Columns 3 and 4 always use selected-epoch condition gaps.')
     args = parser.parse_args()
+    if args.difference_outcome in ('av', 'vo', 'ao'):
+        print('Ignoring legacy --difference-outcome. Columns 3 and 4 use selected-epoch AV−VO and AV−AO gaps.')
     root = args.run_dir
     config = json.loads((root / 'experiment.json').read_text(encoding='utf-8'))
     training_end = config['epochs']  # Only this epoch stores exports directly under each fold.
@@ -355,7 +353,7 @@ def main():
     if any(e < 1 or e > training_end for e in regression_epochs):
         parser.error(f'Regression epochs must be between 1 and {training_end}.')
     if args.reference_epoch in regression_epochs:
-        print('Regression at the reference epoch has zero accuracy change and undefined slopes.')
+        print('At the reference epoch, columns 1 and 2 have zero accuracy change and undefined slopes.')
     ref = read_index(root, args.reference_epoch, config, 'video_noise')
     bank = reference_bank(ref, args)
     if not any(bank.values()):
