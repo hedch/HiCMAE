@@ -22,6 +22,7 @@ from scipy.linalg import cholesky, solve_triangular
 from scipy.optimize import minimize
 from scipy.stats import chi2, linregress
 
+EMOTION_COLORS = ['#0072B2', '#D55E00', '#009E73', '#9A4D96', '#E69F00', '#344054']
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 COLORS = {'AV': '#D55E00', 'VO': '#009E73', 'AO': '#0072B2'}
 KEYS = ['actor', 'emotion']
@@ -218,7 +219,7 @@ def plot_av_ao_difference(actor, emotions, last, args, out):
     stats['n_actors'] = stats.n_actors.fillna(0).astype(int)
     stats.to_csv(out / 'av_ao_difference_by_epoch.csv', index=False)
 
-    colors = ['#0072B2', '#D55E00', '#009E73', '#9A4D96', '#E69F00', '#344054']
+    colors = EMOTION_COLORS
     fig, ax = plt.subplots(figsize=(12, 6))
     ax.axhline(0, color='0.4', ls='--', lw=1)
     for j, emotion in enumerate(emotions):
@@ -289,7 +290,7 @@ def plot_combined_av_vo(data, emotions, epoch, ref, prefix, out):
                emotions=len(names), slope=np.nan, overall_p=np.nan, interaction_p=np.nan,
                overall_df=1, interaction_df=max(0, len(names)-1))
     fig, ax = plt.subplots(figsize=(10, 6))
-    colors = ['#0072B2', '#D55E00', '#009E73', '#9A4D96', '#E69F00', '#344054']
+    colors = EMOTION_COLORS
     for name, color in zip(emotions, colors):
         g = frame[frame.emotion == name]
         ax.scatter(g.x, g.y, s=37, color=color, alpha=.72, edgecolor='white',
@@ -361,6 +362,28 @@ def plot_combined_av_vo(data, emotions, epoch, ref, prefix, out):
     pd.DataFrame([row]).to_csv(out / f'{prefix}_av_vo_mixed.csv', index=False)
 
 
+def plot_emotion_av_vo(x, y, row, color, folder):
+    """Export column three with its existing fit and independent axis limits."""
+    fig, ax = plt.subplots(figsize=(6.2, 5))
+    ax.scatter(x, y, color=color, s=55, alpha=.8, edgecolors='white',
+               linewidths=.6, label=row['emotion'].capitalize())
+    note = 'R² = N/A     p = N/A'
+    if np.isfinite(row['slope']):
+        xx = np.array([x.min(), x.max()])
+        ax.plot(xx, row['intercept'] + row['slope'] * xx, color=color, lw=2)
+        note = f"R² = {row['r_squared']:.3f}     p = {row['p_raw']:.3g}"
+    ax.set_title(note, fontsize=14, pad=12)
+    ax.set(xlabel='Normalized AV − VO heatmap similarity difference',
+           ylabel='Normalized AV − VO accuracy difference')
+    ax.margins(x=.09, y=.12)
+    ax.set_axisbelow(True)
+    ax.grid(alpha=.18)
+    ax.legend(loc='best', frameon=False)
+    fig.tight_layout()
+    fig.savefig(folder / f"{row['emotion']}.png", dpi=240)
+    plt.close(fig)
+
+
 def plot_regressions(pairs, trials, emotions, args, out, epoch):
     """Fit accuracy changes in columns 1–2 and selected-epoch condition contrasts in 3–4."""
     ref = args.reference_epoch
@@ -390,6 +413,8 @@ def plot_regressions(pairs, trials, emotions, args, out, epoch):
         columns.append((xkey, response, f'Normalized AV − {other} similarity', color))
     prefix = f'regression_epoch_{epoch:03d}_ref_{ref:03d}_condition_gaps'
     data.to_csv(out / f'{prefix}_actors.csv', index=False)
+    separate = out / f'{prefix}_av_vo_by_emotion'
+    separate.mkdir(exist_ok=True)
     fig, axes = plt.subplots(len(emotions), len(columns), figsize=(20, 3.7 * len(emotions) + 1.4),
                              squeeze=False, sharex='col')
     results = []
@@ -413,6 +438,8 @@ def plot_regressions(pairs, trials, emotions, args, out, epoch):
                 ax.plot(xx, fit.intercept + fit.slope * xx, color=color, lw=2)
                 note = (f'n = {len(x)}   R² = {fit.rvalue**2:.2f}   '
                         f'p = {fit.pvalue:.3g}')
+            if predictor == 'similarity_AV_VO':
+                plot_emotion_av_vo(x, y, row, EMOTION_COLORS[i], separate)
             results.append(row)
             ax.set_title(note, fontsize=10, pad=7)
             if i == 0:
