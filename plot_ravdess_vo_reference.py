@@ -245,7 +245,6 @@ def plot_regressions(pairs, trials, emotions, args, out):
     fig, axes = plt.subplots(len(emotions), 3, figsize=(15, 3.35 * len(emotions) + 1.4),
                              squeeze=False, sharex='col')
     results = []
-    n_tests = len(emotions) * len(columns)
     for i, emotion in enumerate(emotions):
         group = data[data.emotion == emotion]
         for j, (predictor, response, title, color) in enumerate(columns):
@@ -254,17 +253,16 @@ def plot_regressions(pairs, trials, emotions, args, out):
             ax.scatter(x, y, color=color, alpha=.7, s=35, edgecolors='white', linewidths=.5)
             row = dict(epoch=epoch, emotion=emotion, predictor=predictor, response=response,
                        n=len(x), slope=np.nan, intercept=np.nan, r_squared=np.nan,
-                       p_raw=np.nan, p_bonferroni=np.nan)
+                       p_raw=np.nan)
             note = f'n = {len(x)}   ·   Regression unavailable'
             if len(x) >= 3 and np.ptp(x) > 0 and np.ptp(y) > 0:
                 fit = linregress(x, y)
-                adjusted = min(1., fit.pvalue * n_tests)
                 row.update(slope=fit.slope, intercept=fit.intercept, r_squared=fit.rvalue**2,
-                           p_raw=fit.pvalue, p_bonferroni=adjusted)
+                           p_raw=fit.pvalue)
                 xx = np.array([x.min(), x.max()])
                 ax.plot(xx, fit.intercept + fit.slope * xx, color=color, lw=2)
                 note = (f'n = {len(x)}   R² = {fit.rvalue**2:.2f}   '
-                        f'p = {fit.pvalue:.3g}   Bonf. p = {adjusted:.3g}')
+                        f'p = {fit.pvalue:.3g}')
             results.append(row)
             ax.set_title(note, fontsize=10, pad=7)
             if i == 0:
@@ -285,7 +283,7 @@ def plot_regressions(pairs, trials, emotions, args, out):
     fig.suptitle(f'Heatmap similarity and retest accuracy by actor · Epoch {epoch}',
                  fontsize=18, y=.99)
     fig.text(.5, .962, f'Correct VO reference · Eight retests per actor and emotion per condition · '
-             f'Two-sided slope tests · Bonferroni across {n_tests} comparisons', ha='center')
+             f'Two-sided slope tests · Unadjusted p-values', ha='center')
     fig.subplots_adjust(top=.905, bottom=.035, left=.10, right=.98, hspace=.48, wspace=.29)
     fig.savefig(out / f'{prefix}.png', dpi=180, bbox_inches='tight')
     plt.close(fig)
