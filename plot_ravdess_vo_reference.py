@@ -198,12 +198,12 @@ def plot(summary, emotions, args, out):
         plt.close(fig)
 
 
-def actor_differences(actor):
+def actor_differences(actor, other='AO'):
     """Normalize within actor before computing the group mean and error bars."""
     pairs = actor.pivot(index=['epoch', 'emotion', 'actor'], columns='condition',
-                        values='actor_mean').reindex(columns=['AV', 'AO']).reset_index()
-    total = pairs.AV + pairs.AO
-    pairs['difference'] = (pairs.AV - pairs.AO) / total.where(total.abs() > 1e-12)
+                        values='actor_mean').reindex(columns=['AV', other]).reset_index()
+    total = pairs.AV + pairs[other]
+    pairs['difference'] = (pairs.AV - pairs[other]) / total.where(total.abs() > 1e-12)
     return pairs
 
 
@@ -247,15 +247,15 @@ def plot_regressions(pairs, trials, emotions, args, out):
     accuracy = (trials.groupby(['actor', 'emotion', 'condition']).retest_correct.mean()
                 .unstack('condition').reindex(columns=['AV', 'VO', 'AO']).mul(100).add_suffix('_pct'))
     data = pairs.loc[pairs.epoch == epoch].join(accuracy, on=['actor', 'emotion']).copy()
-    data['gap'] = data.AV_pct - data.AO_pct
-    prefix = f'regression_epoch_{epoch:03d}_{args.difference_outcome}'
+    data['gap'] = data.AV_pct - data.VO_pct
+    prefix = f'regression_epoch_{epoch:03d}_av_vo_{args.difference_outcome}'
     data.to_csv(out / f'{prefix}_actors.csv', index=False)
-    outcome = {'gap': 'gap', 'av': 'AV_pct', 'ao': 'AO_pct'}[args.difference_outcome]
-    labels = {'gap': 'AV − AO accuracy (pp)', 'AV_pct': 'AV correct (%)',
+    outcome = {'gap': 'gap', 'av': 'AV_pct', 'vo': 'VO_pct', 'ao': 'AO_pct'}[args.difference_outcome]
+    labels = {'gap': 'AV − VO accuracy (pp)', 'AV_pct': 'AV correct (%)',
               'VO_pct': 'VO correct (%)', 'AO_pct': 'AO correct (%)'}
     columns = [('AV', 'AV_pct', 'AV cosine similarity', COLORS['AV']),
                ('VO', 'VO_pct', 'VO cosine similarity', COLORS['VO']),
-               ('difference', outcome, 'Normalized AV − AO difference', '#754598')]
+               ('difference', outcome, 'Normalized AV − VO difference', '#754598')]
     fig, axes = plt.subplots(len(emotions), 3, figsize=(15, 3.35 * len(emotions) + 1.4),
                              squeeze=False, sharex='col')
     results = []
@@ -321,9 +321,9 @@ def main():
     parser.add_argument('--comparison', choices=('video', 'average'), default='video',
                         help='Match recordings or compare mean maps per actor and emotion.')
     parser.add_argument('--error', choices=('sd', 'sem'), default='sd')
-    parser.add_argument('--difference-outcome', choices=('gap', 'av', 'ao'), default='gap',
-                        help='Regress AV minus AO accuracy in percentage points, AV accuracy, '
-                             'or AO accuracy on the normalized similarity difference.')
+    parser.add_argument('--difference-outcome', choices=('gap', 'av', 'vo', 'ao'), default='gap',
+                        help='Regress AV minus VO accuracy in percentage points, AV, VO, '
+                             'or AO accuracy on the normalized AV minus VO similarity difference.')
     args = parser.parse_args()
     root = args.run_dir
     config = json.loads((root / 'experiment.json').read_text(encoding='utf-8'))
@@ -384,8 +384,7 @@ def main():
         trials.to_csv(out / f'trials_{epoch:03d}.csv', index=False)
     actor = pd.concat(actors, ignore_index=True)
     ref_actor = actor[actor.epoch == args.reference_epoch]
-    vo_scores = ref_actor.loc[ref_actor.condition == 'VO'].set_index(KEYS).actor_mean
-    reference_pairs = actor_differences(ref_actor).join(vo_scores.rename('VO'), on=KEYS)
+    reference_pairs = actor_differences(ref_actor, other='VO')
     actor = actor[actor.epoch <= last]
     actor.to_csv(out / 'actor_means.csv', index=False)
     grid = pd.MultiIndex.from_product([range(1,last+1), CONDITIONS.values(), config['emotions']],
