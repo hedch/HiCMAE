@@ -1,6 +1,7 @@
 """Plot original-model test accuracy for selected actor-independent fusion epochs.
 
 Example: python plot_ravdess_emotion_epochs.py --run-dir results/run01 --epochs 1 10 30 50
+Also plot Train, AV, VO and AO from epoch 1 through the largest selected epoch.
 Keep analyze_ravdess_fusion_av.py alongside this script. No GPU or heatmap arrays needed.
 """
 import argparse
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from analyze_ravdess_fusion_av import CONDITIONS, final_plot
+from analyze_ravdess_fusion_av import CONDITIONS, final_plot, plot_accuracy
 
 
 def read_epoch(root, epoch, last, emotions):
@@ -56,6 +57,47 @@ def read_epoch(root, epoch, last, emotions):
     return pd.DataFrame(rows, columns=['fold', 'actor', 'emotion', 'condition', 'accuracy_pct'])
 
 
+def accuracy_curve(root, end, last, emotions, out):
+    """Use every epoch through end, independent of the selected emotion panels."""
+    histories, observations = [], []
+    expected = pd.MultiIndex.from_product([range(1, end + 1), ['Train', *CONDITIONS.values()]])
+    for fold in range(1, 7):
+        folder = root / f'fold_{fold:02d}'
+        train = pd.read_csv(folder / 'training.csv').assign(condition='Train')
+        test = pd.read_csv(folder / 'test_by_epoch.csv')
+        test['condition'] = test.condition.map(CONDITIONS)
+        history = pd.concat([train, test], ignore_index=True)
+        history = history.loc[history.epoch.between(1, end)]
+        counts = history.groupby(['epoch', 'condition']).size()
+        if (len(history) != len(expected) or not counts.reindex(expected).eq(1).all()
+                or not history.accuracy.between(0, 1).all()):
+            raise ValueError(f'Incomplete or invalid accuracy records through epoch {end} in {folder}')
+        histories.append(history.assign(fold=fold, accuracy_pct=100 * history.accuracy))
+        log = folder / 'accuracy_by_actor.csv'
+        if log.is_file():
+            saved = pd.read_csv(log)
+            for row in saved.loc[saved.epoch.between(1, end)].itertuples():
+                name = 'Train' if row.condition == 'Train' else CONDITIONS[row.condition]
+                observations.append((fold, row.epoch, name, row.actor, 100 * row.accuracy))
+
+    # Older runs may only have original per-trial predictions and fold means.
+    logged = {epoch for _, epoch, name, _, _ in observations if name != 'Train'}
+    for epoch in range(1, end + 1):
+        if epoch in logged:
+            continue
+        try:
+            trials = read_epoch(root, epoch, last, emotions)
+        except FileNotFoundError:
+            continue  # plot_accuracy uses the fold mean without inventing actor SDs.
+        for (fold, name, actor), value in trials.groupby(['fold', 'condition', 'actor']).accuracy_pct.mean().items():
+            observations.append((fold, epoch, name, actor, value))
+
+    folder = out / f'through_{end:03d}'
+    folder.mkdir(parents=True, exist_ok=True)
+    plot_accuracy(pd.concat(histories, ignore_index=True), observations, end, folder)
+    print('Saved', folder / 'accuracy_by_epoch.png')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', required=True, type=Path)
@@ -77,6 +119,10 @@ def main():
         prefix = f'epoch_{epoch:03d}'
         final_plot(data, emotions, epoch, out, prefix=prefix)
         print('Saved', out / f'{prefix}_emotion_accuracy.png')
+    try:
+        accuracy_curve(args.run_dir, max(args.epochs), last, emotions, out)
+    except (FileNotFoundError, ValueError, KeyError) as exc:
+        errors.append(f'Accuracy curve: {exc}')
     if errors:
         parser.exit(1, '\n'.join(errors) + '\n')
 
