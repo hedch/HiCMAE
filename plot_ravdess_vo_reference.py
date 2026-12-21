@@ -162,6 +162,12 @@ def score(data, bank, args):
     return result
 
 
+def epoch_axis(ax, last):
+    ticks = np.unique(np.rint(np.linspace(1, last, min(last, 9))).astype(int))
+    ax.set_xticks(ticks)
+    ax.set_xlim(.5, last + .5)
+
+
 def plot(summary, emotions, args, out):
     for emotion in emotions:
         fig, ax = plt.subplots(figsize=(10, 5.5))
@@ -178,6 +184,7 @@ def plot(summary, emotions, args, out):
                title=f'{emotion.capitalize()} · Correct VO reference at epoch {args.reference_epoch}')
         ax.set_yticks(np.linspace(0, 1, 11))
         ax.set_ylim(0, 1)
+        epoch_axis(ax, args.reference_epoch)
         ax.legend(ncol=3)
         ax.grid(axis='y', alpha=.2)
         query = 'Correct retests only' if args.correct_only == 'yes' else 'All retests'
@@ -218,6 +225,7 @@ def plot_av_ao_difference(actor, emotions, last, args, out):
     ax.set(xlabel='Epoch', ylabel='(S_AV − S_AO) / (S_AV + S_AO)',
            title=f'Normalized AV − AO similarity difference · Correct VO reference at epoch {args.reference_epoch}')
     ax.grid(axis='y', alpha=.2)
+    epoch_axis(ax, last)
     ax.legend(title='Emotion', loc='center left', bbox_to_anchor=(1, .5), frameon=False)
     fig.text(.5, .02, f'Mean ± {args.error.upper()} across actors with valid AV and AO scores',
              ha='center', fontsize=9)
@@ -293,7 +301,8 @@ def plot_regressions(pairs, trials, emotions, args, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
-    parser.add_argument('--reference-epoch', type=int, required=True)
+    parser.add_argument('--reference-epoch', type=int, required=True,
+                        help='Correct VO reference and final epoch to analyze, inclusive.')
     parser.add_argument('--map-key', choices=('signed', 'relu'), default='relu')
     parser.add_argument('--minmax', choices=('yes', 'no'), default='yes',
                         help='Scale each frame independently before averaging.')
@@ -308,9 +317,10 @@ def main():
     args = parser.parse_args()
     root = args.run_dir
     config = json.loads((root / 'experiment.json').read_text(encoding='utf-8'))
-    last = config['epochs']
-    if not 1 <= args.reference_epoch <= last:
-        parser.error(f'Reference epoch must be between 1 and {last}.')
+    training_end = config['epochs']  # Only this epoch stores exports directly under each fold.
+    last = args.reference_epoch
+    if not 1 <= last <= training_end:
+        parser.error(f'Reference epoch must be between 1 and {training_end}.')
     ref = read_index(root, args.reference_epoch, config, 'video_noise')
     bank = reference_bank(ref, args)
     if not any(bank.values()):
@@ -328,7 +338,7 @@ def main():
         print(f'Epoch {epoch}/{last}', flush=True)
         results = []
         for directory, name in CONDITIONS.items():
-            absent = [f for f in range(1, 7) if not index_path(root, epoch, last, f, directory).is_file()]
+            absent = [f for f in range(1, 7) if not index_path(root, epoch, training_end, f, directory).is_file()]
             if absent:
                 missing.append(dict(epoch=epoch, condition=name, missing_folds=','.join(map(str, absent))))
                 continue
