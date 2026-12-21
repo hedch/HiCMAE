@@ -247,16 +247,21 @@ def plot_regressions(pairs, trials, emotions, args, out):
     accuracy = (trials.groupby(['actor', 'emotion', 'condition']).retest_correct.mean()
                 .unstack('condition').reindex(columns=['AV', 'VO', 'AO']).mul(100).add_suffix('_pct'))
     data = pairs.loc[pairs.epoch == epoch].join(accuracy, on=['actor', 'emotion']).copy()
-    data['gap'] = data.AV_pct - data.VO_pct
-    prefix = f'regression_epoch_{epoch:03d}_av_vo_{args.difference_outcome}'
-    data.to_csv(out / f'{prefix}_actors.csv', index=False)
-    outcome = {'gap': 'gap', 'av': 'AV_pct', 'vo': 'VO_pct', 'ao': 'AO_pct'}[args.difference_outcome]
-    labels = {'gap': 'AV − VO accuracy (pp)', 'AV_pct': 'AV correct (%)',
-              'VO_pct': 'VO correct (%)', 'AO_pct': 'AO correct (%)'}
+    labels = {'AV_pct': 'AV correct (%)', 'VO_pct': 'VO correct (%)', 'AO_pct': 'AO correct (%)'}
     columns = [('AV', 'AV_pct', 'AV cosine similarity', COLORS['AV']),
-               ('VO', 'VO_pct', 'VO cosine similarity', COLORS['VO']),
-               ('difference', outcome, 'Normalized AV − VO difference', '#754598')]
-    fig, axes = plt.subplots(len(emotions), 3, figsize=(15, 3.35 * len(emotions) + 1.4),
+               ('VO', 'VO_pct', 'VO cosine similarity', COLORS['VO'])]
+    for other, color in [('VO', '#754598'), ('AO', COLORS['AO'])]:
+        xkey, ykey = f'similarity_AV_{other}', f'accuracy_AV_{other}'
+        for key, suffix in [(xkey, ''), (ykey, '_pct')]:
+            av, single = data['AV' + suffix], data[other + suffix]
+            total = av + single
+            data[key] = (av - single) / total.where(total.abs() > 1e-12)
+        labels[ykey] = f'Normalized AV − {other} accuracy difference'
+        response = ykey if args.difference_outcome == 'gap' else args.difference_outcome.upper() + '_pct'
+        columns.append((xkey, response, f'Normalized AV − {other} similarity', color))
+    prefix = f'regression_epoch_{epoch:03d}_four_columns_{args.difference_outcome}'
+    data.to_csv(out / f'{prefix}_actors.csv', index=False)
+    fig, axes = plt.subplots(len(emotions), len(columns), figsize=(20, 3.7 * len(emotions) + 1.4),
                              squeeze=False, sharex='col')
     results = []
     for i, emotion in enumerate(emotions):
@@ -288,9 +293,9 @@ def plot_regressions(pairs, trials, emotions, args, out):
                 ax.text(-.27, .5, emotion.capitalize(), transform=ax.transAxes,
                         rotation=90, ha='center', va='center', weight='bold', fontsize=13)
             ax.set_ylabel(labels[response])
-            if response == 'gap':
+            if response.startswith('accuracy_'):
                 ax.axhline(0, ls=':', color='.5', lw=1)
-                ax.set(ylim=(-105, 105), yticks=[-100, -50, 0, 50, 100])
+                ax.set(ylim=(-1.05, 1.05), yticks=[-1, -.5, 0, .5, 1])
             else:
                 ax.set(ylim=(-5, 105), yticks=[0, 25, 50, 75, 100])
             ax.tick_params(labelbottom=True)
@@ -322,8 +327,8 @@ def main():
                         help='Match recordings or compare mean maps per actor and emotion.')
     parser.add_argument('--error', choices=('sd', 'sem'), default='sd')
     parser.add_argument('--difference-outcome', choices=('gap', 'av', 'vo', 'ao'), default='gap',
-                        help='Regress AV minus VO accuracy in percentage points, AV, VO, '
-                             'or AO accuracy on the normalized AV minus VO similarity difference.')
+                        help='Use (AV - single) / (AV + single) for accuracy in both contrast columns '
+                             '(gap, default), or choose one condition’s accuracy.')
     args = parser.parse_args()
     root = args.run_dir
     config = json.loads((root / 'experiment.json').read_text(encoding='utf-8'))
@@ -384,7 +389,8 @@ def main():
         trials.to_csv(out / f'trials_{epoch:03d}.csv', index=False)
     actor = pd.concat(actors, ignore_index=True)
     ref_actor = actor[actor.epoch == args.reference_epoch]
-    reference_pairs = actor_differences(ref_actor, other='VO')
+    reference_pairs = ref_actor.pivot(index=['epoch', *KEYS], columns='condition',
+                                      values='actor_mean').reindex(columns=['AV', 'VO', 'AO']).reset_index()
     actor = actor[actor.epoch <= last]
     actor.to_csv(out / 'actor_means.csv', index=False)
     grid = pd.MultiIndex.from_product([range(1,last+1), CONDITIONS.values(), config['emotions']],
