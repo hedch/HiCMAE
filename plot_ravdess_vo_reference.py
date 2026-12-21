@@ -245,15 +245,16 @@ def plot_regressions(pairs, trials, emotions, args, out):
     epoch = args.reference_epoch
     # Use all eight retests even when only correct trials contribute to similarity.
     accuracy = (trials.groupby(['actor', 'emotion', 'condition']).retest_correct.mean()
-                .unstack('condition').reindex(columns=['AV', 'AO']).mul(100).add_suffix('_pct'))
+                .unstack('condition').reindex(columns=['AV', 'VO', 'AO']).mul(100).add_suffix('_pct'))
     data = pairs.loc[pairs.epoch == epoch].join(accuracy, on=['actor', 'emotion']).copy()
     data['gap'] = data.AV_pct - data.AO_pct
     prefix = f'regression_epoch_{epoch:03d}_{args.difference_outcome}'
     data.to_csv(out / f'{prefix}_actors.csv', index=False)
     outcome = {'gap': 'gap', 'av': 'AV_pct', 'ao': 'AO_pct'}[args.difference_outcome]
-    labels = {'gap': 'AV − AO accuracy (pp)', 'AV_pct': 'AV correct (%)', 'AO_pct': 'AO correct (%)'}
+    labels = {'gap': 'AV − AO accuracy (pp)', 'AV_pct': 'AV correct (%)',
+              'VO_pct': 'VO correct (%)', 'AO_pct': 'AO correct (%)'}
     columns = [('AV', 'AV_pct', 'AV cosine similarity', COLORS['AV']),
-               ('AO', 'AO_pct', 'AO cosine similarity', COLORS['AO']),
+               ('VO', 'VO_pct', 'VO cosine similarity', COLORS['VO']),
                ('difference', outcome, 'Normalized AV − AO difference', '#754598')]
     fig, axes = plt.subplots(len(emotions), 3, figsize=(15, 3.35 * len(emotions) + 1.4),
                              squeeze=False, sharex='col')
@@ -268,7 +269,9 @@ def plot_regressions(pairs, trials, emotions, args, out):
                        n=len(x), slope=np.nan, intercept=np.nan, r_squared=np.nan,
                        p_raw=np.nan)
             note = f'n = {len(x)}   ·   Regression unavailable'
-            if len(x) >= 3 and np.ptp(x) > 0 and np.ptp(y) > 0:
+            if predictor == 'VO' and len(x) and np.ptp(x) <= 1e-12:
+                note = f'n = {len(x)}   ·   Constant VO similarity, p undefined'
+            elif len(x) >= 3 and np.ptp(x) > 0 and np.ptp(y) > 0:
                 fit = linregress(x, y)
                 row.update(slope=fit.slope, intercept=fit.intercept, r_squared=fit.rvalue**2,
                            p_raw=fit.pvalue)
@@ -380,7 +383,9 @@ def main():
             continue
         trials.to_csv(out / f'trials_{epoch:03d}.csv', index=False)
     actor = pd.concat(actors, ignore_index=True)
-    reference_pairs = actor_differences(actor[actor.epoch == args.reference_epoch])
+    ref_actor = actor[actor.epoch == args.reference_epoch]
+    vo_scores = ref_actor.loc[ref_actor.condition == 'VO'].set_index(KEYS).actor_mean
+    reference_pairs = actor_differences(ref_actor).join(vo_scores.rename('VO'), on=KEYS)
     actor = actor[actor.epoch <= last]
     actor.to_csv(out / 'actor_means.csv', index=False)
     grid = pd.MultiIndex.from_product([range(1,last+1), CONDITIONS.values(), config['emotions']],
