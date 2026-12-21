@@ -1,0 +1,207 @@
+"""Plot trial heatmap similarity to correct VO retests at a fixed epoch.
+
+Example: python plot_ravdess_vo_reference.py --run-dir RESULTS --reference-epoch 50
+    --map-key relu --minmax yes --correct-only no
+
+Only saved original-source heatmaps and single_head_retest.csv files are needed.
+For every selected trial, average pairwise cosines to all valid, correct VO trials
+of the same actor and emotion. Then average trials within actor and weight actors
+equally. The reference epoch can include self-comparisons unless --exclude-same-video
+is supplied, which removes matching recordings in ALL conditions and epochs.
+"""
+import argparse
+import json
+from pathlib import Path
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
+COLORS = {'AV': '#D55E00', 'VO': '#009E73', 'AO': '#0072B2'}
+KEYS = ['actor', 'emotion']
+
+
+def trial_vector(signed, map_key, minmax):
+    if signed.shape != (8, 10, 10) or not np.isfinite(signed).all():
+        raise ValueError('Expected eight finite 10 x 10 heatmaps')
+    frames = signed.astype(np.float64).reshape(8, 100)
+    if map_key == 'relu':
+        frames = np.maximum(frames, 0)
+    if minmax:
+        frames -= frames.min(axis=1, keepdims=True)
+        span = frames.max(axis=1, keepdims=True)
+        frames = np.divide(frames, span, out=np.zeros_like(frames), where=span > 0)
+    mean = frames.mean(axis=0)
+    norm = np.linalg.norm(mean)
+    return mean / norm if norm > 0 else None
+
+
+def index_path(root, epoch, last, fold, directory):
+    folder = root / f'fold_{fold:02d}'
+    if epoch != last:
+        folder /= f'epoch_{epoch:03d}'
+    return folder / 'explanations' / directory / 'single_head_retest.csv'
+
+
+def read_index(root, epoch, config, directory):
+    parts = []
+    for fold in range(1, 7):
+        path = index_path(root, epoch, config['epochs'], fold, directory)
+        df = pd.read_csv(path, usecols=['actor', 'label', 'video', 'prediction', 'heatmap'])
+        if df.isna().any().any():
+            raise ValueError(f'Incomplete metadata in {path}')
+        df['path'] = [path.parent / name for name in df.heatmap]
+        df['fold'] = fold
+        parts.append(df)
+    data = pd.concat(parts, ignore_index=True)
+    emotions = config['emotions']
+    expected = pd.MultiIndex.from_product([range(1, 25), range(len(emotions))])
+    counts = data.groupby(['actor', 'label']).size()
+    if (len(data) != 8 * len(expected) or not counts.reindex(expected).eq(8).all()
+            or data.video.duplicated().any() or not data.prediction.isin(range(len(emotions))).all()):
+        raise ValueError(f'Invalid or incomplete trials for {directory}, epoch {epoch}')
+    data['emotion'] = data.label.map(dict(enumerate(emotions)))
+    data['retest_correct'] = data.prediction.eq(data.label)
+    data['epoch'] = epoch
+    data['condition'] = CONDITIONS[directory]
+    return data
+
+
+def vector(row, args):
+    with np.load(row.path, allow_pickle=False) as archive:
+        return trial_vector(archive['signed'], args.map_key, args.minmax == 'yes')
+
+
+def reference_bank(index, args):
+    bank = {}
+    for key, group in index.groupby(KEYS):
+        refs = {}
+        for row in group[group.retest_correct].itertuples():
+            v = vector(row, args)
+            if v is not None:
+                refs[row.video] = v
+        bank[key] = refs
+    return bank
+
+
+def score(data, bank, args):
+    scores, sizes, reasons = [], [], []
+    for row in data.itertuples():
+        refs = bank[row.actor, row.emotion]
+        names = [name for name in refs if not args.exclude_same_video or name != row.video]
+        sizes.append(len(names))
+        value, reason = np.nan, ''
+        if args.correct_only == 'yes' and not row.retest_correct:
+            reason = 'incorrect_query'
+        elif not names:
+            reason = 'no_eligible_reference'
+        else:
+            v = vector(row, args)
+            if v is None:
+                reason = 'zero_norm_query'
+            else:
+                # Average pairwise cosines, without re-normalizing the reference mean.
+                value = float(np.clip(np.stack([refs[n] for n in names]) @ v, -1, 1).mean())
+        scores.append(value)
+        reasons.append(reason)
+    result = data.drop(columns='path').copy()
+    result['reference_epoch'] = args.reference_epoch
+    result['reference_count'] = sizes
+    result['cosine'] = scores
+    result['excluded_reason'] = reasons
+    return result
+
+
+def plot(summary, emotions, args, out):
+    for emotion in emotions:
+        fig, ax = plt.subplots(figsize=(10, 5.5))
+        ax.axvline(args.reference_epoch, color='0.55', ls='--', lw=1)
+        for j, (name, color) in enumerate(COLORS.items()):
+            g = summary[(summary.emotion == emotion) & (summary.condition == name)].sort_values('epoch')
+            x, y, err = (g[k].to_numpy(dtype=float) for k in ['epoch', 'mean', args.error])
+            ax.plot(x, y, color=color, label=name, marker='o', ms=3, lw=1.6)
+            ok = np.isfinite(err)
+            if ok.any():
+                ax.errorbar(x[ok] + (j-1)*.075, y[ok], yerr=err[ok], fmt='none',
+                            capsize=2, lw=.9, alpha=.7, color=color)
+        ax.set(xlabel='Epoch', ylabel='Mean cosine similarity',
+               title=f'{emotion.capitalize()} · Correct VO reference at epoch {args.reference_epoch}')
+        ax.legend(ncol=3)
+        ax.grid(axis='y', alpha=.2)
+        query = 'Correct retests only' if args.correct_only == 'yes' else 'All retests'
+        note = 'Same video excluded' if args.exclude_same_video else 'Same video included when eligible'
+        fig.text(.5, .02, f'{query}  ·  Mean ± {args.error.upper()} across contributing actors  ·  {note}',
+                 ha='center', fontsize=9)
+        fig.tight_layout(rect=(0, .05, 1, 1))
+        fig.savefig(out / f'{emotion}.png', dpi=180)
+        plt.close(fig)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
+    parser.add_argument('--reference-epoch', type=int, required=True)
+    parser.add_argument('--map-key', choices=('signed', 'relu'), default='relu')
+    parser.add_argument('--minmax', choices=('yes', 'no'), default='yes',
+                        help='Scale each frame independently before averaging.')
+    parser.add_argument('--correct-only', choices=('yes', 'no'), default='no',
+                        help='Filter query trials only. References always require correct VO retests.')
+    parser.add_argument('--error', choices=('sd', 'sem'), default='sd')
+    parser.add_argument('--exclude-same-video', action='store_true')
+    args = parser.parse_args()
+    root = args.run_dir
+    config = json.loads((root / 'experiment.json').read_text(encoding='utf-8'))
+    last = config['epochs']
+    if not 1 <= args.reference_epoch <= last:
+        parser.error(f'Reference epoch must be between 1 and {last}.')
+    ref = read_index(root, args.reference_epoch, config, 'video_noise')
+    bank = reference_bank(ref, args)
+    if not any(bank.values()):
+        parser.error('No correct VO references with nonzero norm. Check the epoch and preprocessing.')
+    identity = ref.set_index('video')[['fold', 'actor', 'label']].sort_index()
+    mode = 'different_video' if args.exclude_same_video else 'all_videos'
+    out = (root / 'analysis' / 'vo_reference' / f'epoch_{args.reference_epoch:03d}'
+           / f'{args.map_key}_minmax_{args.minmax}_correct_only_{args.correct_only}_{mode}_{args.error}')
+    out.mkdir(parents=True, exist_ok=True)
+    coverage = ref.groupby(KEYS).retest_correct.sum().rename('correct_vo_trials').reset_index()
+    coverage['valid_references'] = [len(bank[k]) for k in coverage[KEYS].itertuples(index=False, name=None)]
+    coverage.to_csv(out / 'reference_counts.csv', index=False)
+    actors, missing = [], []
+    for epoch in range(1, last+1):
+        print(f'Epoch {epoch}/{last}', flush=True)
+        results = []
+        for directory, name in CONDITIONS.items():
+            absent = [f for f in range(1, 7) if not index_path(root, epoch, last, f, directory).is_file()]
+            if absent:
+                missing.append(dict(epoch=epoch, condition=name, missing_folds=','.join(map(str, absent))))
+                continue
+            data = read_index(root, epoch, config, directory)
+            if not identity.equals(data.set_index('video')[['fold', 'actor', 'label']].sort_index()):
+                raise ValueError(f'Trial mismatch with VO reference at epoch {epoch}, {name}')
+            results.append(score(data, bank, args))
+        if not results:
+            continue
+        trials = pd.concat(results, ignore_index=True)
+        trials.to_csv(out / f'trials_{epoch:03d}.csv', index=False)
+        actors.append(trials.groupby(['epoch','condition',*KEYS]).cosine.agg(
+            actor_mean='mean', valid_trials='count').reset_index())
+    actor = pd.concat(actors, ignore_index=True)
+    actor.to_csv(out / 'actor_means.csv', index=False)
+    grid = pd.MultiIndex.from_product([range(1,last+1), CONDITIONS.values(), config['emotions']],
+                                      names=['epoch','condition','emotion'])
+    summary = actor.groupby(list(grid.names)).actor_mean.agg(
+        mean='mean', sd='std', sem='sem', n_actors='count').reindex(grid).reset_index()
+    summary['n_actors'] = summary.n_actors.fillna(0).astype(int)
+    summary.to_csv(out / 'similarity_by_epoch.csv', index=False)
+    pd.DataFrame(missing, columns=['epoch','condition','missing_folds']).to_csv(out / 'missing_epochs.csv', index=False)
+    if missing:
+        print('Missing explanation exports are left as gaps. See missing_epochs.csv.')
+    plot(summary, config['emotions'], args, out)
+    print('Results:', out)
+
+
+if __name__ == '__main__':
+    main()
