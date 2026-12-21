@@ -18,7 +18,9 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from scipy.stats import linregress
+from scipy.linalg import cholesky, solve_triangular
+from scipy.optimize import minimize
+from scipy.stats import chi2, linregress
 
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 COLORS = {'AV': '#D55E00', 'VO': '#009E73', 'AO': '#0072B2'}
@@ -183,8 +185,8 @@ def plot(summary, emotions, args, out):
                             capsize=2, lw=.9, alpha=.7, color=color)
         ax.set(xlabel='Epoch', ylabel='Mean cosine similarity',
                title=f'{emotion.capitalize()} · Correct VO reference at epoch {args.reference_epoch}')
-        ax.set_yticks(np.linspace(0, 1, 11))
-        ax.set_ylim(0, 1)
+        ax.set_yticks(np.linspace(0, 1.5, 16))
+        ax.set_ylim(0, 1.5)
         epoch_axis(ax, args.end_epoch)
         ax.legend(ncol=3)
         ax.grid(axis='y', alpha=.2)
@@ -238,6 +240,125 @@ def plot_av_ao_difference(actor, emotions, last, args, out):
     fig.tight_layout(rect=(0, .05, 1, 1))
     fig.savefig(out / 'av_ao_normalized_difference.png', dpi=180)
     plt.close(fig)
+
+
+def mixed_ml(y, design, kernels):
+    """Gaussian ML with independent random terms. Profile out beta and residual variance.
+
+    Covariance = residual variance * (I + sum(ratio_j * Z_j Z_j.T)).
+    Each nonnegative ratio is a random-effect variance / residual variance.
+    Fixed-effect comparisons require ML, not REML.
+    """
+    n = len(y)
+    if n <= design.shape[1] or np.linalg.matrix_rank(design) < design.shape[1]:
+        raise ValueError('insufficient independent observations')
+    block = np.column_stack((y, design))
+
+    def profile(theta, details=False):
+        cov = np.eye(n)
+        for ratio, kernel in zip(np.expm1(theta), kernels):
+            cov += ratio * kernel
+        lower = cholesky(cov, lower=True, check_finite=False)
+        white = solve_triangular(lower, block, lower=True, check_finite=False)
+        target, x = white[:, 0], white[:, 1:]
+        beta = np.linalg.lstsq(x, target, rcond=None)[0]
+        residual = target - x @ beta
+        scale = residual @ residual / n
+        if scale <= np.finfo(float).eps * np.var(y):
+            raise ValueError('insufficient residual variation')
+        # Minus twice log likelihood, omitting constants common to both models.
+        dev = n * np.log(scale) + 2 * np.log(np.diag(lower)).sum()
+        return (dev, beta, scale * np.expm1(theta)) if details else dev
+
+    fits = [minimize(profile, np.full(len(kernels), start), method='L-BFGS-B',
+                     bounds=[(0, 18)] * len(kernels)) for start in (0., 1.)]
+    usable = [fit for fit in fits if fit.success and np.isfinite(fit.fun) and max(fit.x) < 18]
+    if not usable:
+        raise ValueError('variance estimates did not converge')
+    return profile(min(usable, key=lambda fit: fit.fun).x, details=True)
+
+
+def plot_combined_av_vo(data, emotions, epoch, ref, prefix, out):
+    """Use the same valid actor-emotion points as regression column three."""
+    frame = data[['actor', 'emotion', 'similarity_AV_VO', 'accuracy_AV_VO_selected']].copy()
+    frame.columns = ['actor', 'emotion', 'x', 'y']
+    frame = frame.replace([np.inf, -np.inf], np.nan).dropna()
+    x, y = frame.x.to_numpy(float), frame.y.to_numpy(float)
+    names = [e for e in emotions if e in set(frame.emotion)]
+    row = dict(epoch=epoch, reference_epoch=ref, n=len(x), actors=frame.actor.nunique(),
+               emotions=len(names), slope=np.nan, overall_p=np.nan, interaction_p=np.nan,
+               overall_df=1, interaction_df=max(0, len(names)-1))
+    fig, ax = plt.subplots(figsize=(10, 6))
+    colors = ['#0072B2', '#D55E00', '#009E73', '#9A4D96', '#E69F00', '#344054']
+    for name, color in zip(emotions, colors):
+        g = frame[frame.emotion == name]
+        ax.scatter(g.x, g.y, s=37, color=color, alpha=.72, edgecolor='white',
+                   linewidth=.5, label=f'{name.capitalize()} (n={len(g)})')
+
+    if len(names) == len(emotions) and len(x) and np.ptp(x) > 1e-12 and np.ptp(y) > 1e-12:
+        center, spread = x.mean(), x.std()
+        z = (x - center) / spread
+        a = pd.get_dummies(frame.actor).to_numpy(float)
+        e = pd.get_dummies(frame.emotion).reindex(columns=names).to_numpy(float)
+        slopes = e * z[:, None]
+        one = np.ones((len(x), 1))
+        actor = a @ a.T
+        # Overall: crossed actor and emotion intercepts, independent emotion
+        # slopes on centered similarity. Retain all random terms under H0.
+        # Interaction: estimate the six named slopes as fixed effects, with
+        # separate emotion intercepts and a shared random intercept per actor.
+        tests = [
+            ('overall', one, np.column_stack((one, z)), [actor, e @ e.T, slopes @ slopes.T]),
+            ('interaction', np.column_stack((e, z)), np.column_stack((e, slopes)), [actor])]
+        for test, null, full, kernels in tests:
+            try:
+                dev0, _, _ = mixed_ml(y, null, kernels)
+                dev1, beta, variances = mixed_ml(y, full, kernels)
+                if dev1 > dev0 + 1e-5:
+                    raise ValueError('inconsistent likelihoods')
+                stat = max(0., dev0 - dev1)
+                row[test + '_lr'] = stat
+                row[test + '_p'] = chi2.sf(stat, full.shape[1] - null.shape[1])
+                row[test + '_status'] = 'boundary variance' if min(variances) == 0 else 'ok'
+                if test == 'overall':
+                    row['slope'] = beta[1] / spread
+                    row['intercept'] = beta[0] - center * row['slope']
+                    xx = np.array([x.min(), x.max()])
+                    ax.plot(xx, row['intercept'] + row['slope'] * xx, color='black',
+                            ls='--', lw=2.4, label='Overall')
+                else:
+                    for i, (name, color) in enumerate(zip(names, colors)):
+                        values = x[e[:, i] == 1]
+                        xx = np.array([values.min(), values.max()])
+                        row[name + '_slope'] = beta[len(names)+i] / spread
+                        ax.plot(xx, beta[i] + row[name + '_slope'] * (xx - center),
+                                color=color, lw=1.8)
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                row[test + '_status'] = str(exc)
+    else:
+        row['overall_status'] = row['interaction_status'] = 'missing emotion or constant data'
+
+    def ptext(value):
+        return f'{value:.3g}' if np.isfinite(value) else 'unavailable'
+
+    for test in ('overall', 'interaction'):
+        if row[test + '_status'] != 'ok':
+            print(f"Epoch {epoch} {test} model: {row[test + '_status']}")
+    ax.set(xlabel='Normalized AV − VO heatmap similarity difference',
+           ylabel='Normalized AV − VO accuracy difference')
+    ax.set_title(f"Overall slope p = {ptext(row['overall_p'])}      "
+                 f"Similarity × emotion p = {ptext(row['interaction_p'])}", pad=12)
+    fig.suptitle(f'AV − VO across emotions · Epoch {epoch} · VO reference {ref}', fontsize=16)
+    ax.axhline(0, color='.6', lw=.8, ls=':')
+    ax.grid(alpha=.17)
+    ax.set_axisbelow(True)
+    ax.legend(loc='center left', bbox_to_anchor=(1, .5), frameon=False)
+    fig.text(.5, .025, f"{len(x)} actor–emotion observations from {row['actors']} actors"
+             "  ·  Unadjusted likelihood-ratio tests", ha='center')
+    fig.tight_layout(rect=(0, .055, 1, .98))
+    fig.savefig(out / f'{prefix}_av_vo_mixed.png', dpi=180)
+    plt.close(fig)
+    pd.DataFrame([row]).to_csv(out / f'{prefix}_av_vo_mixed.csv', index=False)
 
 
 def plot_regressions(pairs, trials, emotions, args, out, epoch):
@@ -314,6 +435,7 @@ def plot_regressions(pairs, trials, emotions, args, out, epoch):
     fig.savefig(out / f'{prefix}.png', dpi=180, bbox_inches='tight')
     plt.close(fig)
     pd.DataFrame(results).to_csv(out / f'{prefix}_stats.csv', index=False)
+    plot_combined_av_vo(data, emotions, epoch, ref, prefix, out)
 
 
 def main():
