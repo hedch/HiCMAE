@@ -189,6 +189,42 @@ def plot(summary, emotions, args, out):
         plt.close(fig)
 
 
+def plot_av_ao_difference(actor, emotions, last, args, out):
+    """Normalize within actor before computing the group mean and error bars."""
+    pairs = actor.pivot(index=['epoch', 'emotion', 'actor'], columns='condition',
+                        values='actor_mean').reindex(columns=['AV', 'AO']).reset_index()
+    total = pairs.AV + pairs.AO
+    pairs['difference'] = (pairs.AV - pairs.AO) / total.where(total.abs() > 1e-12)
+    pairs.to_csv(out / 'av_ao_difference_by_actor.csv', index=False)
+    grid = pd.MultiIndex.from_product([range(1, last + 1), emotions], names=['epoch', 'emotion'])
+    stats = pairs.groupby(['epoch', 'emotion']).difference.agg(
+        mean='mean', sd='std', sem='sem', n_actors='count').reindex(grid).reset_index()
+    stats['n_actors'] = stats.n_actors.fillna(0).astype(int)
+    stats.to_csv(out / 'av_ao_difference_by_epoch.csv', index=False)
+
+    colors = ['#0072B2', '#D55E00', '#009E73', '#9A4D96', '#E69F00', '#344054']
+    fig, ax = plt.subplots(figsize=(12, 6))
+    ax.axhline(0, color='0.4', ls='--', lw=1)
+    for j, emotion in enumerate(emotions):
+        g = stats[stats.emotion == emotion]
+        x, y, err = (g[k].to_numpy(dtype=float) for k in ['epoch', 'mean', args.error])
+        color = colors[j % len(colors)]
+        ax.plot(x, y, label=emotion.capitalize(), color=color, marker='o', ms=3, lw=1.7)
+        ok = np.isfinite(err)
+        if ok.any():
+            ax.errorbar(x[ok] + (j - 2.5) * .06, y[ok], yerr=err[ok], fmt='none',
+                        color=color, alpha=.5, capsize=1.6, lw=.8)
+    ax.set(xlabel='Epoch', ylabel='(S_AV − S_AO) / (S_AV + S_AO)',
+           title=f'Normalized AV − AO similarity difference · Correct VO reference at epoch {args.reference_epoch}')
+    ax.grid(axis='y', alpha=.2)
+    ax.legend(title='Emotion', loc='center left', bbox_to_anchor=(1, .5), frameon=False)
+    fig.text(.5, .02, f'Mean ± {args.error.upper()} across actors with valid AV and AO scores',
+             ha='center', fontsize=9)
+    fig.tight_layout(rect=(0, .05, 1, 1))
+    fig.savefig(out / 'av_ao_normalized_difference.png', dpi=180)
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run-dir', '--result-folder', type=Path, required=True)
@@ -258,6 +294,7 @@ def main():
     if missing:
         print('Missing explanation exports are left as gaps. See missing_epochs.csv.')
     plot(summary, config['emotions'], args, out)
+    plot_av_ao_difference(actor, config['emotions'], last, args, out)
     print('Results:', out)
 
 
