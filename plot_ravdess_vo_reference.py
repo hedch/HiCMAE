@@ -4,10 +4,10 @@ Example: python plot_ravdess_vo_reference.py --run-dir RESULTS --reference-epoch
     --map-key relu --minmax yes --correct-only no
 
 Only saved original-source heatmaps and single_head_retest.csv files are needed.
-Compare each trial only with its exact recording's correct VO retest at the
-reference epoch. A missing or undefined match excludes the trial. Average matched
-trials within each actor and weight contributing actors equally. --correct-only
-filters the current trial independently of the mandatory correct VO reference.
+--comparison video matches the exact recording and averages trial cosines.
+--comparison average compares the mean current heatmap to the mean correct VO
+heatmap within each actor and emotion, allowing different sets of recordings.
+Only the current trials are filtered by --correct-only. Both modes weight actors equally.
 """
 import argparse
 import json
@@ -36,7 +36,7 @@ def trial_vector(signed, map_key, minmax):
         frames = np.divide(frames, span, out=np.zeros_like(frames), where=span > 0)
     mean = frames.mean(axis=0)
     norm = np.linalg.norm(mean)
-    return mean / norm if norm > 0 else None
+    return mean if norm > 0 else None
 
 
 def index_path(root, epoch, last, fold, directory):
@@ -87,6 +87,54 @@ def reference_bank(index, args):
     return bank
 
 
+def cosine(x, y):
+    nx, ny = np.linalg.norm(x), np.linalg.norm(y)
+    if nx == 0 or ny == 0:
+        return np.nan
+    return 1.0 if np.array_equal(x, y) else float(np.clip((x / nx) @ (y / ny), -1, 1))
+
+
+def average_scores(data, bank, args):
+    # Average preprocessed maps before the cosine calculation, with no trial L2 scaling.
+    details = data.drop(columns='path').copy()
+    details['reference_epoch'] = args.reference_epoch
+    details['reference_count'] = 0
+    details['excluded_reason'] = ''
+    details['included_in_mean'] = False
+    rows = []
+    for (actor, emotion), group in data.groupby(KEYS):
+        refs = bank[actor, emotion]
+        details.loc[group.index, 'reference_count'] = len(refs)
+        selected = group
+        if args.correct_only == 'yes':
+            selected = group[group.retest_correct]
+            details.loc[group.index[~group.retest_correct], 'excluded_reason'] = 'incorrect_query'
+        maps = []
+        score = np.nan
+        reason = ''
+        if not refs:
+            details.loc[selected.index, 'excluded_reason'] = 'no_eligible_reference'
+            reason = 'no_eligible_reference'
+        else:
+            for trial in selected.itertuples():
+                v = vector(trial, args)
+                if v is None:
+                    details.at[trial.Index, 'excluded_reason'] = 'zero_norm_query'
+                else:
+                    maps.append(v)
+                    details.at[trial.Index, 'included_in_mean'] = True
+            if maps:
+                score = cosine(np.mean(maps, axis=0), np.mean(list(refs.values()), axis=0))
+                if not np.isfinite(score):
+                    reason = 'zero_norm_mean'
+            else:
+                reason = 'no_eligible_query'
+        rows.append(dict(epoch=group.epoch.iloc[0], condition=group.condition.iloc[0],
+                         actor=actor, emotion=emotion, actor_mean=score, valid_trials=len(maps),
+                         reference_count=len(refs), excluded_reason=reason))
+    return details, pd.DataFrame(rows)
+
+
 def score(data, bank, args):
     scores, sizes, reasons = [], [], []
     for row in data.itertuples():
@@ -102,8 +150,7 @@ def score(data, bank, args):
             if v is None:
                 reason = 'zero_norm_query'
             else:
-                # Both vectors have unit length. Preserve exact self-similarity.
-                value = 1.0 if np.array_equal(v, reference) else float(np.clip(v @ reference, -1, 1))
+                value = cosine(v, reference)
         scores.append(value)
         reasons.append(reason)
     result = data.drop(columns='path').copy()
@@ -131,7 +178,8 @@ def plot(summary, emotions, args, out):
         ax.legend(ncol=3)
         ax.grid(axis='y', alpha=.2)
         query = 'Correct retests only' if args.correct_only == 'yes' else 'All retests'
-        note = 'Matched by actor, emotion and recording'
+        note = ('Matched by actor, emotion and recording' if args.comparison == 'video'
+                else 'Cosine of mean maps per actor and emotion')
         fig.text(.5, .02, f'{query}  ·  Mean ± {args.error.upper()} across contributing actors  ·  {note}',
                  ha='center', fontsize=9)
         fig.tight_layout(rect=(0, .05, 1, 1))
@@ -148,6 +196,8 @@ def main():
                         help='Scale each frame independently before averaging.')
     parser.add_argument('--correct-only', choices=('yes', 'no'), default='no',
                         help='Filter query trials only. References always require correct VO retests.')
+    parser.add_argument('--comparison', choices=('video', 'average'), default='video',
+                        help='Match recordings or compare mean maps per actor and emotion.')
     parser.add_argument('--error', choices=('sd', 'sem'), default='sd')
     args = parser.parse_args()
     root = args.run_dir
@@ -160,7 +210,7 @@ def main():
     if not any(bank.values()):
         parser.error('No correct VO references with nonzero norm. Check the epoch and preprocessing.')
     identity = ref.set_index('video')[['fold', 'actor', 'label']].sort_index()
-    mode = 'same_video_only'
+    mode = 'same_video_only' if args.comparison == 'video' else 'average_maps'
     out = (root / 'analysis' / 'vo_reference' / f'epoch_{args.reference_epoch:03d}'
            / f'{args.map_key}_minmax_{args.minmax}_correct_only_{args.correct_only}_{mode}_{args.error}')
     out.mkdir(parents=True, exist_ok=True)
@@ -179,13 +229,19 @@ def main():
             data = read_index(root, epoch, config, directory)
             if not identity.equals(data.set_index('video')[['fold', 'actor', 'label']].sort_index()):
                 raise ValueError(f'Trial mismatch with VO reference at epoch {epoch}, {name}')
-            results.append(score(data, bank, args))
+            if args.comparison == 'average':
+                details, means = average_scores(data, bank, args)
+                results.append(details)
+                actors.append(means)
+            else:
+                details = score(data, bank, args)
+                results.append(details)
+                actors.append(details.groupby(['epoch','condition',*KEYS]).cosine.agg(
+                    actor_mean='mean', valid_trials='count').reset_index())
         if not results:
             continue
         trials = pd.concat(results, ignore_index=True)
         trials.to_csv(out / f'trials_{epoch:03d}.csv', index=False)
-        actors.append(trials.groupby(['epoch','condition',*KEYS]).cosine.agg(
-            actor_mean='mean', valid_trials='count').reset_index())
     actor = pd.concat(actors, ignore_index=True)
     actor.to_csv(out / 'actor_means.csv', index=False)
     grid = pd.MultiIndex.from_product([range(1,last+1), CONDITIONS.values(), config['emotions']],
@@ -193,6 +249,8 @@ def main():
     summary = actor.groupby(list(grid.names)).actor_mean.agg(
         mean='mean', sd='std', sem='sem', n_actors='count').reindex(grid).reset_index()
     summary['n_actors'] = summary.n_actors.fillna(0).astype(int)
+    totals = actor.loc[actor.actor_mean.notna()].groupby(list(grid.names)).valid_trials.sum()
+    summary['n_trials'] = totals.reindex(grid, fill_value=0).to_numpy()
     summary.to_csv(out / 'similarity_by_epoch.csv', index=False)
     pd.DataFrame(missing, columns=['epoch','condition','missing_folds']).to_csv(out / 'missing_epochs.csv', index=False)
     if missing:
