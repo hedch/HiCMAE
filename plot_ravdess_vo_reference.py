@@ -175,6 +175,8 @@ def plot(summary, emotions, args, out):
                             capsize=2, lw=.9, alpha=.7, color=color)
         ax.set(xlabel='Epoch', ylabel='Mean cosine similarity',
                title=f'{emotion.capitalize()} · Correct VO reference at epoch {args.reference_epoch}')
+        ax.set_yticks(np.linspace(0, 1, 11))
+        ax.set_ylim(0, 1)
         ax.legend(ncol=3)
         ax.grid(axis='y', alpha=.2)
         query = 'Correct retests only' if args.correct_only == 'yes' else 'All retests'
