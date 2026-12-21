@@ -18,6 +18,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.stats import linregress
 
 CONDITIONS = {'both': 'AV', 'video_noise': 'VO', 'audio_neutral': 'AO'}
 COLORS = {'AV': '#D55E00', 'VO': '#009E73', 'AO': '#0072B2'}
@@ -223,6 +224,72 @@ def plot_av_ao_difference(actor, emotions, last, args, out):
     fig.tight_layout(rect=(0, .05, 1, 1))
     fig.savefig(out / 'av_ao_normalized_difference.png', dpi=180)
     plt.close(fig)
+    return pairs
+
+
+def plot_regressions(pairs, trials, emotions, args, out):
+    """Fit two-sided OLS slope tests at the reference epoch, one point per actor."""
+    epoch = args.reference_epoch
+    # Use all eight retests even when only correct trials contribute to similarity.
+    accuracy = (trials.groupby(['actor', 'emotion', 'condition']).retest_correct.mean()
+                .unstack('condition').reindex(columns=['AV', 'AO']).mul(100).add_suffix('_pct'))
+    data = pairs.loc[pairs.epoch == epoch].join(accuracy, on=['actor', 'emotion']).copy()
+    data['gap'] = data.AV_pct - data.AO_pct
+    prefix = f'regression_epoch_{epoch:03d}_{args.difference_outcome}'
+    data.to_csv(out / f'{prefix}_actors.csv', index=False)
+    outcome = {'gap': 'gap', 'av': 'AV_pct', 'ao': 'AO_pct'}[args.difference_outcome]
+    labels = {'gap': 'AV − AO accuracy (pp)', 'AV_pct': 'AV correct (%)', 'AO_pct': 'AO correct (%)'}
+    columns = [('AV', 'AV_pct', 'AV cosine similarity', COLORS['AV']),
+               ('AO', 'AO_pct', 'AO cosine similarity', COLORS['AO']),
+               ('difference', outcome, 'Normalized AV − AO difference', '#754598')]
+    fig, axes = plt.subplots(len(emotions), 3, figsize=(15, 3.35 * len(emotions) + 1.4),
+                             squeeze=False, sharex='col')
+    results = []
+    n_tests = len(emotions) * len(columns)
+    for i, emotion in enumerate(emotions):
+        group = data[data.emotion == emotion]
+        for j, (predictor, response, title, color) in enumerate(columns):
+            ax = axes[i, j]
+            x, y = group[[predictor, response]].dropna().to_numpy(dtype=float).T
+            ax.scatter(x, y, color=color, alpha=.7, s=35, edgecolors='white', linewidths=.5)
+            row = dict(epoch=epoch, emotion=emotion, predictor=predictor, response=response,
+                       n=len(x), slope=np.nan, intercept=np.nan, r_squared=np.nan,
+                       p_raw=np.nan, p_bonferroni=np.nan)
+            note = f'n = {len(x)}   ·   Regression unavailable'
+            if len(x) >= 3 and np.ptp(x) > 0 and np.ptp(y) > 0:
+                fit = linregress(x, y)
+                adjusted = min(1., fit.pvalue * n_tests)
+                row.update(slope=fit.slope, intercept=fit.intercept, r_squared=fit.rvalue**2,
+                           p_raw=fit.pvalue, p_bonferroni=adjusted)
+                xx = np.array([x.min(), x.max()])
+                ax.plot(xx, fit.intercept + fit.slope * xx, color=color, lw=2)
+                note = (f'n = {len(x)}   R² = {fit.rvalue**2:.2f}   '
+                        f'p = {fit.pvalue:.3g}   Bonf. p = {adjusted:.3g}')
+            results.append(row)
+            ax.set_title(note, fontsize=10, pad=7)
+            if i == 0:
+                ax.text(.5, 1.23, title, transform=ax.transAxes, ha='center',
+                        fontsize=13, weight='bold', color=color)
+            if j == 0:
+                ax.text(-.27, .5, emotion.capitalize(), transform=ax.transAxes,
+                        rotation=90, ha='center', va='center', weight='bold', fontsize=13)
+            ax.set_ylabel(labels[response])
+            if response == 'gap':
+                ax.axhline(0, ls=':', color='.5', lw=1)
+                ax.set(ylim=(-105, 105), yticks=[-100, -50, 0, 50, 100])
+            else:
+                ax.set(ylim=(-5, 105), yticks=[0, 25, 50, 75, 100])
+            ax.tick_params(labelbottom=True)
+            ax.grid(alpha=.18)
+            ax.set_axisbelow(True)
+    fig.suptitle(f'Heatmap similarity and retest accuracy by actor · Epoch {epoch}',
+                 fontsize=18, y=.99)
+    fig.text(.5, .962, f'Correct VO reference · Eight retests per actor and emotion per condition · '
+             f'Two-sided slope tests · Bonferroni across {n_tests} comparisons', ha='center')
+    fig.subplots_adjust(top=.905, bottom=.035, left=.10, right=.98, hspace=.48, wspace=.29)
+    fig.savefig(out / f'{prefix}.png', dpi=180, bbox_inches='tight')
+    plt.close(fig)
+    pd.DataFrame(results).to_csv(out / f'{prefix}_stats.csv', index=False)
 
 
 def main():
@@ -237,6 +304,9 @@ def main():
     parser.add_argument('--comparison', choices=('video', 'average'), default='video',
                         help='Match recordings or compare mean maps per actor and emotion.')
     parser.add_argument('--error', choices=('sd', 'sem'), default='sd')
+    parser.add_argument('--difference-outcome', choices=('gap', 'av', 'ao'), default='gap',
+                        help='Regress AV minus AO accuracy in percentage points, AV accuracy, '
+                             'or AO accuracy on the normalized similarity difference.')
     args = parser.parse_args()
     root = args.run_dir
     config = json.loads((root / 'experiment.json').read_text(encoding='utf-8'))
@@ -279,6 +349,8 @@ def main():
         if not results:
             continue
         trials = pd.concat(results, ignore_index=True)
+        if epoch == args.reference_epoch:
+            reference_trials = trials
         trials.to_csv(out / f'trials_{epoch:03d}.csv', index=False)
     actor = pd.concat(actors, ignore_index=True)
     actor.to_csv(out / 'actor_means.csv', index=False)
@@ -294,7 +366,8 @@ def main():
     if missing:
         print('Missing explanation exports are left as gaps. See missing_epochs.csv.')
     plot(summary, config['emotions'], args, out)
-    plot_av_ao_difference(actor, config['emotions'], last, args, out)
+    pairs = plot_av_ao_difference(actor, config['emotions'], last, args, out)
+    plot_regressions(pairs, reference_trials, config['emotions'], args, out)
     print('Results:', out)
 
 
