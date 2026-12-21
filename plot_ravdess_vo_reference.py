@@ -1,6 +1,6 @@
 """Plot trial heatmap similarity to correct VO retests at a fixed epoch.
 
-Example: python plot_ravdess_vo_reference.py --run-dir RESULTS --reference-epoch 50 --end-epoch 30
+Example: python plot_ravdess_vo_reference.py --run-dir RESULTS --reference-epoch 50 --end-epoch 30 --regression-epochs 5 10 20
     --map-key relu --minmax yes --correct-only no
 
 Only saved original-source heatmaps and single_head_retest.csv files are needed.
@@ -240,9 +240,9 @@ def plot_av_ao_difference(actor, emotions, last, args, out):
     plt.close(fig)
 
 
-def plot_regressions(pairs, trials, emotions, args, out):
-    """Regress reference-minus-end accuracy changes on end-epoch similarities."""
-    epoch, ref = args.end_epoch, args.reference_epoch
+def plot_regressions(pairs, trials, emotions, args, out, epoch):
+    """Regress reference-minus-selected accuracy changes on selected-epoch similarities."""
+    ref = args.reference_epoch
     data = pairs.copy()
     data['reference_epoch'] = ref
     # Compute accuracy from all eight retests before applying heatmap eligibility.
@@ -267,7 +267,7 @@ def plot_regressions(pairs, trials, emotions, args, out):
         labels[ykey + '_change'] = f'Change in normalized AV − {other} gap'
         response = ykey + '_change' if args.difference_outcome == 'gap' else args.difference_outcome.upper() + '_change'
         columns.append((xkey, response, f'Normalized AV − {other} similarity', color))
-    prefix = f'regression_end_{epoch:03d}_ref_{ref:03d}_change_{args.difference_outcome}'
+    prefix = f'regression_epoch_{epoch:03d}_ref_{ref:03d}_change_{args.difference_outcome}'
     data.to_csv(out / f'{prefix}_actors.csv', index=False)
     fig, axes = plt.subplots(len(emotions), len(columns), figsize=(20, 3.7 * len(emotions) + 1.4),
                              squeeze=False, sharex='col')
@@ -322,7 +322,10 @@ def main():
     parser.add_argument('--reference-epoch', type=int, required=True,
                         help='Epoch for correct VO reference maps and reference accuracy.')
     parser.add_argument('--end-epoch', type=int,
-                        help='Epoch for regression predictors and end accuracy, and last epoch of the curves (default: final training epoch).')
+                        help='Last epoch of the curves (default: final training epoch).')
+    parser.add_argument('--regression-epochs', type=int, nargs='+', metavar='EPOCH',
+                        help='One or more epochs for separate regressions against the fixed VO '
+                             'reference. Defaults to --end-epoch. May exceed the curve cutoff.')
     parser.add_argument('--map-key', choices=('signed', 'relu'), default='relu')
     parser.add_argument('--minmax', choices=('yes', 'no'), default='yes',
                         help='Scale each frame independently before averaging.')
@@ -332,7 +335,7 @@ def main():
                         help='Match recordings or compare mean maps per actor and emotion.')
     parser.add_argument('--error', choices=('sd', 'sem'), default='sd')
     parser.add_argument('--difference-outcome', choices=('gap', 'av', 'vo', 'ao'), default='gap',
-                        help='Use reference minus end change in normalized accuracy contrasts '
+                        help='Use reference minus selected epoch change in normalized accuracy contrasts '
                              '(gap, default), or choose one condition’s accuracy change.')
     args = parser.parse_args()
     root = args.run_dir
@@ -345,6 +348,11 @@ def main():
         parser.error(f'End epoch must be between 1 and {training_end}.')
     if not 1 <= args.reference_epoch <= training_end:
         parser.error(f'Reference epoch must be between 1 and {training_end}.')
+    regression_epochs = set(args.regression_epochs or [last])
+    if any(e < 1 or e > training_end for e in regression_epochs):
+        parser.error(f'Regression epochs must be between 1 and {training_end}.')
+    if args.reference_epoch in regression_epochs:
+        print('Regression at the reference epoch has zero accuracy change and undefined slopes.')
     ref = read_index(root, args.reference_epoch, config, 'video_noise')
     bank = reference_bank(ref, args)
     if not any(bank.values()):
@@ -358,11 +366,9 @@ def main():
     coverage['valid_references'] = [len(bank[k]) for k in coverage[KEYS].itertuples(index=False, name=None)]
     coverage.to_csv(out / 'reference_counts.csv', index=False)
     actors, missing, endpoint_trials = [], [], []
-    epochs = list(range(1, last + 1))
-    if args.reference_epoch > last:
-        epochs.append(args.reference_epoch)  # Load reference accuracy without scoring extra heatmaps.
-    for epoch in epochs:
-        print(f'Epoch {epoch}/{last}' if epoch <= last else f'Reference accuracy at epoch {epoch}', flush=True)
+    endpoints = regression_epochs | {args.reference_epoch}
+    for epoch in sorted(set(range(1, last + 1)) | endpoints):
+        print(f'Epoch {epoch}/{last}' if epoch <= last else f'Regression data at epoch {epoch}', flush=True)
         results = []
         for directory, name in CONDITIONS.items():
             absent = [f for f in range(1, 7) if not index_path(root, epoch, training_end, f, directory).is_file()]
@@ -375,9 +381,9 @@ def main():
             data = read_index(root, epoch, config, directory)
             if not identity.equals(data.set_index('video')[['fold', 'actor', 'label']].sort_index()):
                 raise ValueError(f'Trial mismatch with VO reference at epoch {epoch}, {name}')
-            if epoch in (last, args.reference_epoch):
+            if epoch in endpoints:
                 endpoint_trials.append(data[['epoch', *KEYS, 'condition', 'retest_correct']])
-            if epoch > last:
+            if epoch > last and epoch not in regression_epochs:
                 continue
             if args.comparison == 'average':
                 details, means = average_scores(data, bank, args)
@@ -388,16 +394,15 @@ def main():
                 results.append(details)
                 actors.append(details.groupby(['epoch','condition',*KEYS]).cosine.agg(
                     actor_mean='mean', valid_trials='count').reset_index())
-        if not results:
+        if not results or epoch > last:
             continue
         trials = pd.concat(results, ignore_index=True)
         trials.to_csv(out / f'trials_{epoch:03d}.csv', index=False)
     if not actors:
         parser.error('No complete condition exports in the requested epoch range.')
     actor = pd.concat(actors, ignore_index=True)
-    end_actor = actor[actor.epoch == last]
-    end_pairs = end_actor.pivot(index=['epoch', *KEYS], columns='condition',
-                                      values='actor_mean').reindex(columns=['AV', 'VO', 'AO']).reset_index()
+    selected = actor[actor.epoch.isin(regression_epochs)]
+    actor = actor[actor.epoch <= last]
     actor.to_csv(out / 'actor_means.csv', index=False)
     grid = pd.MultiIndex.from_product([range(1,last+1), CONDITIONS.values(), config['emotions']],
                                       names=['epoch','condition','emotion'])
@@ -412,11 +417,16 @@ def main():
         print('Missing explanation exports are left as gaps. See missing_epochs.csv.')
     plot(summary, config['emotions'], args, out)
     plot_av_ao_difference(actor, config['emotions'], last, args, out)
-    if end_pairs.empty:
-        print(f'No complete data at end epoch {last}. Skipping regressions.')
-    else:
-        plot_regressions(end_pairs, pd.concat(endpoint_trials, ignore_index=True),
-                         config['emotions'], args, out)
+    endpoint_data = pd.concat(endpoint_trials, ignore_index=True)
+    for epoch in sorted(regression_epochs):
+        group = selected[selected.epoch == epoch]
+        if group.empty:
+            print(f'No complete data at epoch {epoch}. Skipping that regression.')
+            continue
+        pairs = group.pivot(index=['epoch', *KEYS], columns='condition',
+                            values='actor_mean').reindex(columns=['AV', 'VO', 'AO']).reset_index()
+        print(f'Regression epoch {epoch} against VO reference {args.reference_epoch}', flush=True)
+        plot_regressions(pairs, endpoint_data, config['emotions'], args, out, epoch)
     print('Results:', out)
 
 
