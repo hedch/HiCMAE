@@ -51,11 +51,9 @@ def paired_tests(table):
         t, p = np.nan, np.nan
         if len(pair) >= 2 and delta.std() > 0:
             t, p = ttest_rel(pair[target], pair[other])
-        adj = min(1., 5 * p) if np.isfinite(p) else np.nan
-        stars = '***' if adj < .001 else '**' if adj < .01 else '*' if adj < .05 else ''
+        stars = '***' if p < .001 else '**' if p < .01 else '*' if p < .05 else ''
         rows.append(dict(target=target, other=other, n_pairs=len(pair), df=max(0, len(pair)-1),
-                         mean_paired_difference=delta.mean(), t=t, p_raw=p,
-                         p_bonferroni=adj, stars=stars))
+                         mean_paired_difference=delta.mean(), t=t, p_raw=p, stars=stars))
     return pd.DataFrame(rows)
 
 
@@ -102,7 +100,7 @@ def plot_bars(data, order, metric, args, out):
              f'Cosine similarity to correct VO heatmaps at epoch {args.reference_epoch}')
     ax.set_title(f'{title}  ·  Epoch {args.epoch}', pad=14, fontsize=14)
     ax.set_ylabel(f'Normalized {metric} difference  (AV − AO) / (AV + AO)')
-    fig.text(.5, .025, f'Mean ± {args.error.upper()} across actors   ·   Paired tests with Bonferroni correction'
+    fig.text(.5, .025, f'Mean ± {args.error.upper()} across actors   ·   Two-sided paired tests, unadjusted p-values'
              '   ·   * p < .05    ** p < .01    *** p < .001', ha='center', fontsize=9)
     fig.tight_layout(rect=(0, .055, 1, 1))
     fig.savefig(out / f'{metric}_av_ao.png', dpi=220)
