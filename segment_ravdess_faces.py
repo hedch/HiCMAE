@@ -2,6 +2,7 @@
 
 python segment_ravdess_faces.py --video-root RAVDESS/videos --output-dir RAVDESS/masks --device cuda:0
 
+For three GPUs replace --device cuda:0 with --gpus 0 1 2. Batch size is per GPU.
 Install torch, decord, numpy, Pillow, transformers and safetensors.
 The first run downloads jonathandinu/face-parsing. No training results are needed.
 Output: <output-dir>/<space>/<relative-video-stem>.npz. masks[t,y,x] is a
@@ -11,6 +12,8 @@ the entire frame at original resolution and needs considerably more RAM.
 The preview PNG is only for inspection. Never interpolate class IDs as floats.
 """
 import argparse
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor
 import csv
 import json
 from pathlib import Path
@@ -140,11 +143,42 @@ def process(video, dest, args, names, predict, reader):
     return 'saved', n, int((~flags).sum())
 
 
+def run_shard(args, jobs, report, gpu=None):
+    if gpu is not None:
+        import torch
+        torch.cuda.set_device(gpu)
+        args.device = f'cuda:{gpu}'
+    from decord import VideoReader, cpu
+
+    def reader(path):
+        return VideoReader(path, ctx=cpu(0), num_threads=1, fault_tol=0)
+
+    names, predict = make_parser(args)
+    failed = 0
+    with report.open('w', newline='', encoding='utf-8') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(['video', 'output', 'status', 'frames', 'frames_without_features', 'error'])
+        for i, (video, dest) in enumerate(jobs, 1):
+            error = ''
+            try:
+                status, n, missing = process(video, dest, args, names, predict, reader)
+            except Exception as exc:
+                failed += 1
+                status, n, missing, error = 'failed', '', '', str(exc)
+            writer.writerow([video, dest, status, n, missing, error])
+            stream.flush()
+            print(f'[{args.device or "auto"} {i}/{len(jobs)}] {video.name} {status} {n} frames {error}', flush=True)
+    return names, failed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--video-root', required=True, type=Path)
     parser.add_argument('--output-dir', required=True, type=Path)
-    parser.add_argument('--device', help='cuda:0, cuda:1, etc. or cpu')
+    devices = parser.add_mutually_exclusive_group()
+    devices.add_argument('--device', help='cuda:0, cuda:1, etc. or cpu')
+    devices.add_argument('--gpus', type=int, nargs='+', metavar='ID',
+                         help='CUDA indices, e.g. --gpus 0 1 2. One process per GPU.')
     parser.add_argument('--batch-size', type=int, default=4)
     parser.add_argument('--space', choices=['hicmae', 'native'], default='hicmae')
     parser.add_argument('--model', default=MODEL, help='Hugging Face ID or local checkpoint folder')
@@ -162,30 +196,41 @@ def main():
     if len(set(paths)) != len(paths):
         parser.error('Two videos in one folder share the same stem. Use separate input roots.')
     videos = videos[:args.limit]
-    from decord import VideoReader, cpu
-
-    def reader(path):
-        return VideoReader(path, ctx=cpu(0), num_threads=1, fault_tol=0)
-
-    names, predict = make_parser(args)
+    jobs = list(zip(videos, paths))
     root.mkdir(parents=True, exist_ok=True)
+    report = root / ('preview_manifest.csv' if args.limit else 'manifest.csv')
+    if args.gpus is None:
+        names, failed = run_shard(args, jobs, report)
+    else:
+        import torch
+        count = torch.cuda.device_count()
+        if len(set(args.gpus)) != len(args.gpus) or any(i < 0 or i >= count for i in args.gpus):
+            parser.error(f'Use distinct visible GPU indices. Found {count} CUDA devices.')
+        gpus = args.gpus[:len(jobs)]
+        parts = [report.with_name(f'{report.stem}_gpu{gpu}.csv') for gpu in gpus]
+        # Windows spawn isolates CUDA contexts. Each output belongs to exactly one worker.
+        with ProcessPoolExecutor(max_workers=len(gpus), mp_context=mp.get_context('spawn')) as pool:
+            futures = [pool.submit(run_shard, args, jobs[i::len(gpus)], parts[i], gpu)
+                       for i, gpu in enumerate(gpus)]
+            results = [future.result() for future in futures]
+        names = results[0][0]
+        if any(labels != names for labels, _ in results):
+            raise RuntimeError('Workers returned inconsistent segmentation labels')
+        failed = sum(errors for _, errors in results)
+        rows = []
+        for part in parts:
+            with part.open(newline='', encoding='utf-8') as stream:
+                reader = csv.reader(stream)
+                header = next(reader)
+                rows.extend(reader)
+        if len(rows) != len(jobs) or len({row[1] for row in rows}) != len(jobs):
+            raise RuntimeError('Missing or duplicate video outputs in GPU reports')
+        with report.open('w', newline='', encoding='utf-8') as stream:
+            writer = csv.writer(stream)
+            writer.writerow(header)
+            writer.writerows(sorted(rows))
     legend = {i: dict(label=name, rgb=PALETTE[i].tolist()) for i, name in enumerate(names)}
     (root / 'labels.json').write_text(json.dumps(legend, indent=2), encoding='utf-8')
-    failed = 0
-    report = root / ('preview_manifest.csv' if args.limit else 'manifest.csv')
-    with report.open('w', newline='', encoding='utf-8') as stream:
-        writer = csv.writer(stream)
-        writer.writerow(['video', 'output', 'status', 'frames', 'frames_without_features', 'error'])
-        for i, (video, dest) in enumerate(zip(videos, paths), 1):
-            error = ''
-            try:
-                status, n, missing = process(video, dest, args, names, predict, reader)
-            except Exception as exc:
-                failed += 1
-                status, n, missing, error = 'failed', '', '', str(exc)
-            writer.writerow([video, dest, status, n, missing, error])
-            stream.flush()
-            print(f'[{i}/{len(videos)}] {video.name} {status} {n} frames {error}', flush=True)
     print('Report:', report)
     if failed:
         raise SystemExit(f'{failed} videos failed. Check the manifest, fix the cause and rerun.')
